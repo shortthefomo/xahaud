@@ -46,7 +46,7 @@ Hybrid transcript, signed by both algorithms over the same bytes:
 
 The label and both public keys are inside the signed bytes. The account id is the hash of the full on-wire public key, so the Ed25519 half alone is a different account. Verification requires both signatures. There is no classic-only path for that account.
 
-SLH-DSA-128s and bare ML-DSA-44 sign the message with an empty FIPS context. SLH-DSA-128s may be a master key or a regular (recovery) key, including as a multisigner. It is not a second encoding of the hybrid account.
+SLH-DSA-128s and bare ML-DSA-44 sign with the external FIPS function and an empty context. That is the domain-separator prefix `0x00 || 0x00` in front of the message. It is not the internal function over the raw message. SLH-DSA-128s may be a master key or a regular (recovery) key, including as a multisigner. It is not a second encoding of the hybrid account.
 
 ## Behaviour
 
@@ -62,12 +62,16 @@ The verification cache is a fixed-size map keyed by `(type byte, sha512Half(key 
 
 ## Crypto
 
-PQClean's clean ML-DSA-44 (FIPS 204) and SPHINCS+-SHA2-128s-simple (FIPS 205 SLH-DSA-128s), vendored under `external/pqclean/`. NIST known-answer test count 0 for each, checked in `src/test/protocol/PQKey_test.cpp`, plus a hybrid round trip that fails if either half is stripped.
+ML-DSA-44 is PQClean's clean implementation of FIPS 204, under `external/pqclean/`. It stays only if it matches the NIST ACVP FIPS 204 vectors. PQClean's SPHINCS+-SHA2-128s-simple is the round-3 submission. Those signatures are not FIPS 205, and the same sizes do not make them interchangeable, so that tree is not used.
+
+SLH-DSA-SHA2-128s is `pq-code-package/slhdsa-c` commit `4d41884ab277ad7511fdc54123744a565b79b9a1`, under `external/slhdsa/`. It implements final FIPS 205. Public key 32 bytes, secret key 64, signature 7,856. The two libraries are built separately. Their SHAKE and Keccak symbols are not compiled in one translation unit.
+
+Known-answer tests read a verbatim subset of `usnistgov/ACVP-Server` `gen-val/json-files` for revisions `FIPS204` and `FIPS205`, not the later `tr1` files and not a PQClean nistkat printer. The subset is every ML-DSA-44 and SLH-DSA-SHA2-128s keyGen case, plus pure signature cases for both: external with an empty context (accept and reject) and internal (accept and reject), deterministic and hedged. Pre-hash and external-μ cases are left out. The subset records the ACVP-Server commit and the sha256 of each source file. Tests compare against those bytes. Hedged signing draws `rnd` and `addrnd` from `RAND_bytes`. ACVP tests supply the vector seed and `rnd` instead. A hybrid round trip, in `src/test/protocol/PQKey_test.cpp`, fails if either half is stripped. The ACVP tests themselves are in `src/test/crypto/PQSig_test.cpp`.
 
 ## Commits
 
 1. This plan.
-2. Vendored implementations, RNG abort, secret wiping, NIST KAT tests.
+2. Vendored FIPS 204 and FIPS 205 implementations, RNG abort, secret wiping, ACVP known-answer tests.
 3. Key encoding, hybrid verification, cache, `PQHybrid` amendment.
 4. Preflight, transaction signatures, multisign, master-key checks, size caps.
 5. Import guards and priced `util_verify`.
