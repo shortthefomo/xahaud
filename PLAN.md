@@ -56,6 +56,8 @@ SLH-DSA-128s and bare ML-DSA-44 sign with the external FIPS function and an empt
 
 `util_verify` accepts a PQ key only while `PQHybrid` is enabled. Each such verification adds a synthetic instruction cost (hybrid or ML-DSA-44: 4,096; SLH-DSA-128s: 16,384) to the hook's instruction count, and refuses the call when that cost would pass the hook's prepaid `sfFee` budget. The guard, when the amendment is enabled, adds the SLH-DSA cost to every `util_verify` call so a newly installed hook pays for the worst case up front. The 65,535 cap still applies, which limits how many of those calls a hook can contain.
 
+Pricing tradeoff: with `PQHybrid` enabled, every `util_verify` call is priced at the SLH-DSA cost of 16,384 instructions against the 65,535 limit, so a newly installed hook fits at most 3 calls (65,535 / 16,384 is just under 4). Without the amendment a call counts as 1 instruction whatever the key, so a classic Ed25519 hook could in theory hold tens of thousands. The existing 11-call test hook is now rejected at install. Lighter pricing for classic keys, for example charging the PQ cost only when the key argument can be a PQ key, may be worth considering.
+
 RNG for key generation and signing uses `RAND_bytes`. Failure aborts the process. Secret buffers are wiped with `secure_erase` on destruction and after use.
 
 The verification cache is a fixed-size map keyed by `(type byte, sha512Half(key || signature || message))`.
