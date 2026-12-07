@@ -104,7 +104,9 @@ target_link_libraries(xrpl.libxrpl.crypto PUBLIC
   xahau::mldsa44
   xahau::slhdsa
 )
-set_source_files_properties(src/libxrpl/crypto/PQSig.cpp
+set_source_files_properties(
+  src/libxrpl/crypto/PQSig.cpp
+  src/libxrpl/protocol/PQKey.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 
 add_module(xrpl hook)
