@@ -32,11 +32,11 @@ Type byte, reserved range `0xE0`–`0xEF` except `0xED` (classic Ed25519):
 | `0xE2` | `0xE2` \|\| SLH-DSA-128s pk (32). 33 bytes | SLH-DSA-128s sig (7,856) | Master and recovery keys |
 | none, length 1,312 | raw ML-DSA-44 pk | raw ML-DSA-44 sig (2,420) | AlphaNet form, verify-only so Import / B2M can accept it later |
 | `0xE3` | reserved for Falcon-512 | | not accepted |
-| `0xE0`, `0xE4`–`0xEC`, `0xEE`, `0xEF` | reserved | | not accepted |
+| `0xE0`, `0xE4`–`0xEC`, `0xEE`, `0xEF` | reserved, including for a possible later reference form | | not accepted |
 
 `0xE2` is 33 bytes but is not a classic key, because the first byte is not `0xED`, `0x02`, or `0x03`. `publicKeyType` stays classic-only, so `PublicKey` never truncates a PQ key.
 
-The bare 1,312-byte key is AlphaNet's length discrimination (XLS discussion #295). It verifies as pure ML-DSA-44 over the message. It is not a native account key: preflight does not accept it for `sfSigningPubKey`. The verifier and the account-id helper understand it, so a later Import change can allow it without a new encoding.
+The bare 1,312-byte key is AlphaNet's length discrimination (XLS discussion #295). It verifies as pure ML-DSA-44 over the message. It is not a native account key: preflight does not accept it for `sfSigningPubKey`. The verifier and the account-id helper understand it, so a later Import change can allow a burned XRPL transaction that carries the raw key, without a new encoding. A reference-signed transaction cannot be imported. See below.
 
 Hybrid transcript, signed by both algorithms over the same bytes:
 
@@ -60,6 +60,18 @@ RNG for key generation and signing uses `RAND_bytes`. Failure aborts the process
 
 The verification cache is a fixed-size map keyed by `(type byte, sha512Half(key || signature || message))`.
 
+## XRPL PR 8815
+
+XRPLF/rippled#8815 is a draft, not merged. It adds standalone ML-DSA-44 as `KeyType::Dilithium` behind `Quantum`. `PQKeySet` writes the key once into a `PQPublicKey` ledger entry, and later transactions put a 21-byte reference in `SigningPubKey`. A separate `WitnessSeparation` amendment stores transactions without their signature fields, and transaction ids stay the same. Validator manifests go on-ledger, so proposals and validations use a 33-byte key reference.
+
+PR 8815 had not been considered when this plan was originally written; the inline approach was chosen before 8815 was reviewed. This branch keeps inline keys under `PQHybrid`. The account id is the hash of the on-wire key, verification needs no ledger read, and there is no key object, refcount, or reserve. That keeps the #892 bug class out of this amendment.
+
+Import can use the bare 1,312-byte ML-DSA-44 path for an XRPL transaction that contains the raw key and signature. An 8815 reference-signed transaction cannot be imported. Its `SigningPubKey` is not the key, and checking it would require the `PQPublicKey` entry from XRPL state, which Import does not have.
+
+The reserved type bytes stay unused, including `0xE3` for Falcon-512. A later amendment can add a reference form in that range without changing the `0xE1` or `0xE2` encodings. This branch does not take 8815's `KeyType` numbers or its reference layout. Re-check that encoding after 8815 merges, before Import of XRPL post-quantum transactions is implemented.
+
+The signature, not the key, is most of the byte size. Omitting signatures from stored transactions, as `WitnessSeparation` does, saves more than a key reference and can be its own amendment. It does not change how a transaction is signed.
+
 ## Crypto
 
 ML-DSA-44 is PQClean's clean implementation of FIPS 204, under `external/pqclean/`. It stays only if it matches the NIST ACVP FIPS 204 vectors. PQClean's SPHINCS+-SHA2-128s-simple is the round-3 submission. Those signatures are not FIPS 205, and the same sizes do not make them interchangeable, so that tree is not used.
@@ -75,3 +87,5 @@ Known-answer tests read a verbatim subset of `usnistgov/ACVP-Server` `gen-val/js
 3. Key encoding, hybrid verification, cache, `PQHybrid` amendment.
 4. Preflight, transaction signatures, multisign, master-key checks, size caps.
 5. Import guards and priced `util_verify`.
+
+A separate `fix:` commit, outside that series, patches the local RocksDB recipe and vendors the gRPC 1.50.1 recipe so both build with Apple clang 21 and libc++. The gRPC recipe is the Conan Center 1.50.1 recipe plus those portability patches. Export it before `conan install`, the same way as RocksDB.
