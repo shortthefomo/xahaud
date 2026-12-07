@@ -15964,7 +15964,10 @@ public:
     {
         testcase("Test util_verify");
         using namespace jtx;
-        Env env{*this, features};
+        // This hook calls util_verify eleven times. PQHybrid prices each
+        // call at the SLH-DSA cost, which does not fit in the 65535 guard.
+        // The classic checks run with that amendment off.
+        Env env{*this, features - featurePQHybrid};
 
         auto const alice = Account{"alice"};
         auto const bob = Account{"bob"};
@@ -16073,6 +16076,20 @@ public:
 
         // invoke the hook
         env(pay(bob, alice, XRP(1)), M("test util_verify"), fee(XRP(1)));
+
+        if (!features[featurePQHybrid])
+            return;
+
+        testcase("util_verify exceeds the guard when PQHybrid is on");
+        Env priced{*this, features};
+        auto const pricedAlice = Account{"alice"};
+        priced.fund(XRP(10000), pricedAlice);
+        priced(
+            ripple::test::jtx::hook(
+                pricedAlice, {{hso(hook_wasm, overrideFlag)}}, 0),
+            M("set util_verify priced"),
+            HSFEE,
+            ter(temMALFORMED));
     }
 
     void

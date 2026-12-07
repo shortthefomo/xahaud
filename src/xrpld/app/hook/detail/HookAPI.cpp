@@ -1,10 +1,13 @@
 // Implementation of decoupled Hook APIs for emit and related helpers.
 
 #include <xrpld/app/hook/HookAPI.h>
+#include <xrpld/app/hook/applyHook.h>
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/ledger/TransactionMaster.h>
 #include <xrpld/app/tx/detail/Import.h>
 #include <xrpld/ledger/ApplyViewImpl.h>
+#include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/STParsedJSON.h>
 #include <algorithm>
 #include <limits>
@@ -13,6 +16,29 @@ namespace hook {
 
 using namespace ripple;
 using namespace hook_float;
+
+namespace {
+
+Expected<bool, HookReturnCode>
+chargePqVerify(HookContext& hookCtx, std::uint32_t cost)
+{
+    // No prepaid fee, or a call from outside executeWasm: fail closed.
+    if (hookCtx.pqVerifyBudget == 0 || hookCtx.vmCtx == nullptr)
+        return Unexpected(FEE_TOO_LARGE);
+
+    auto* stats = WasmEdge_VMGetStatisticsContext(hookCtx.vmCtx);
+    if (stats == nullptr)
+        return Unexpected(FEE_TOO_LARGE);
+
+    std::uint64_t const used = WasmEdge_StatisticsGetInstrCount(stats);
+    if (used + hookCtx.pqVerifyCost + cost > hookCtx.pqVerifyBudget)
+        return Unexpected(FEE_TOO_LARGE);
+
+    hookCtx.pqVerifyCost += cost;
+    return true;
+}
+
+}  // namespace
 
 /// control APIs
 // _g
@@ -43,20 +69,44 @@ Expected<bool, HookReturnCode>
 HookAPI::util_verify(Slice const& data, Slice const& sig, Slice const& key)
     const
 {
-    if (key.size() != 33)
-        return Unexpected(INVALID_KEY);
-
     if (data.size() == 0)
         return Unexpected(TOO_SMALL);
 
-    if (sig.size() < 30)
-        return Unexpected(TOO_SMALL);
+    bool const pqEnabled =
+        hookCtx.applyCtx.view().rules().enabled(featurePQHybrid);
+    auto const form = pq::keyForm(key);
+    bool const pqKey = form == pq::KeyForm::Hybrid ||
+        form == pq::KeyForm::Slh || form == pq::KeyForm::MlDsa44;
 
-    if (!publicKeyType(key))
+    // Classic keys, and every key while PQHybrid is off, keep the old checks.
+    // A 33-byte 0xE2 key is not classic, so it stays INVALID_KEY until the
+    // amendment is on.
+    if (!pqEnabled || !pqKey)
+    {
+        if (key.size() != 33)
+            return Unexpected(INVALID_KEY);
+
+        if (sig.size() < 30)
+            return Unexpected(TOO_SMALL);
+
+        if (!publicKeyType(key))
+            return Unexpected(INVALID_KEY);
+
+        ripple::PublicKey pubkey{key};
+        return ripple::verify(pubkey, data, sig, false);
+    }
+
+    auto const cost = pq::verifyInstructionCost(key);
+    if (!cost)
         return Unexpected(INVALID_KEY);
 
-    ripple::PublicKey pubkey{key};
-    return ripple::verify(pubkey, data, sig, false);
+    if (sig.empty())
+        return Unexpected(TOO_SMALL);
+
+    if (auto const charged = chargePqVerify(hookCtx, *cost); !charged)
+        return Unexpected(charged.error());
+
+    return pq::verify(key, data, sig);
 }
 
 uint256

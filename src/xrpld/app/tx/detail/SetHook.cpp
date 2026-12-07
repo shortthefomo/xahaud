@@ -30,6 +30,7 @@
 #include <xrpl/hook/Guard.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STObject.h>
@@ -49,6 +50,9 @@
 #include <variant>
 #include <vector>
 #include <wasmedge/wasmedge.h>
+
+static_assert(
+    pqSlhVerifyInstructionCost == ripple::pq::slhVerifyInstructionCost);
 
 #define DEBUG_GUARD_CHECK 1
 #define HS_ACC() \
@@ -589,7 +593,8 @@ SetHook::validateHookSetEntry(SetHookCtx& ctx, STObject const& hookSetObj)
                     logger,
                     hsacc,
                     hook_api::getImportWhitelist(ctx.rules),
-                    hook_api::getGuardRulesVersion(ctx.rules));
+                    hook_api::getGuardRulesVersion(ctx.rules),
+                    ctx.rules.enabled(featurePQHybrid));
 
                 if (ctx.j.trace())
                 {

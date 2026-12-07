@@ -233,6 +233,13 @@ struct HookContext
     // Lazy-initialized HookAPI member
     mutable std::unique_ptr<HookAPI> api_;
 
+    // Post-quantum util_verify surcharge. The budget is the prepaid sfFee
+    // (or sfHookCallbackFee) in drops, which is 1:1 with instruction count.
+    // vmCtx is set only while executeWasm is inside the VM.
+    uint64_t pqVerifyCost{0};
+    uint64_t pqVerifyBudget{0};
+    WasmEdge_VMContext* vmCtx{nullptr};
+
     // Access the HookAPI instance (lazy initialization)
     HookAPI&
     api() const
@@ -441,6 +448,16 @@ public:
             return;
         }
 
+        hookCtx.vmCtx = vm.ctx;
+        struct ClearVm
+        {
+            HookContext& ctx;
+            ~ClearVm()
+            {
+                ctx.vmCtx = nullptr;
+            }
+        } clearVm{hookCtx};
+
         WasmEdge_Result res =
             WasmEdge_VMRegisterModuleFromImport(vm.ctx, this->importObj);
 
@@ -473,7 +490,7 @@ public:
 
         auto* statsCtx = WasmEdge_VMGetStatisticsContext(vm.ctx);
         hookCtx.result.instructionCount =
-            WasmEdge_StatisticsGetInstrCount(statsCtx);
+            WasmEdge_StatisticsGetInstrCount(statsCtx) + hookCtx.pqVerifyCost;
 
         // RH NOTE: stack unwind will clean up WasmEdgeVM
     }

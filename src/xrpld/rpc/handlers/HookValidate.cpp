@@ -25,6 +25,7 @@
 #include <xrpl/hook/Enum.h>
 #include <xrpl/hook/Guard.h>
 #include <xrpl/protocol/ErrorCodes.h>
+#include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/RPCErr.h>
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/jss.h>
@@ -81,7 +82,8 @@ doHookValidate(RPC::JsonContext& context)
             logger,
             "",
             hook_api::getImportWhitelist(rules),
-            hook_api::getGuardRulesVersion(rules));
+            hook_api::getGuardRulesVersion(rules),
+            rules.enabled(featurePQHybrid));
     }
     catch (std::exception const& e)
     {

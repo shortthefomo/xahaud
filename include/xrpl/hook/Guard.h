@@ -267,6 +267,12 @@ compute_wce(
     return worst_case_execution;
 };
 
+// Worst-case host cost of one util_verify. Matches
+// pq::slhVerifyInstructionCost. The walker has already counted the call as one
+// instruction, so it adds this value minus one. Kept here because Guard.h does
+// not include protocol.
+inline constexpr uint32_t pqSlhVerifyInstructionCost = 16384;
+
 // checks the WASM binary for the appropriate required _g guard calls and
 // rejects it if they are not found start_offset is where the codesection or
 // expr under analysis begins and end_offset is where it ends returns {worst
@@ -291,7 +297,10 @@ check_guard(
      * might have unforeseen consequences, without also rolling back further
      * changes that are fine.
      */
-    uint64_t rulesVersion = 0
+    uint64_t rulesVersion = 0,
+    int const* utilVerifyIdx = nullptr,
+    int utilVerifyCount = 0,
+    bool pricePqVerify = false
 
 )
 {
@@ -529,6 +538,26 @@ check_guard(
             {
                 if (guard_count++ > MAX_GUARD_CALLS)
                     GUARD_ERROR("Too many guard calls! Limit is 1024");
+            }
+
+            // Price every util_verify at the SLH-DSA cost so the install fee
+            // covers the most expensive key. Saturate at 65535: wrapping a
+            // uint32 would make a huge call count look cheap, and the
+            // worst-case check below rejects a count of 65535.
+            if (pricePqVerify && utilVerifyIdx != nullptr)
+            {
+                for (int n = 0; n < utilVerifyCount; ++n)
+                {
+                    if (callee_idx != static_cast<uint64_t>(utilVerifyIdx[n]))
+                        continue;
+                    constexpr uint32_t extra = pqSlhVerifyInstructionCost - 1;
+                    uint32_t const count = current->instruction_count;
+                    uint32_t const room =
+                        count >= 0xFFFFU ? 0 : 0xFFFFU - count;
+                    current->instruction_count =
+                        count + (extra > room ? room : extra);
+                    break;
+                }
             }
 
             continue;
@@ -876,7 +905,8 @@ validateGuards(
      * might have unforeseen consequences, without also rolling back further
      * changes that are fine.
      */
-    uint64_t rulesVersion = 0x00)
+    uint64_t rulesVersion = 0x00,
+    bool pricePqVerify = false)
 {
     uint64_t byteCount = wasm.size();
 
@@ -921,6 +951,7 @@ validateGuards(
 
     // now we check for guards... first check if _g is imported
     int guard_import_number = -1;
+    std::vector<int> utilVerifyImports;
     int last_import_number = -1;
     int import_count = 0;
     int last_section_type = 0;
@@ -1070,6 +1101,8 @@ validateGuards(
                 {
                     guard_import_number = func_upto;
                 }
+                if (import_name == "util_verify")
+                    utilVerifyImports.push_back(func_upto);
                 if (!found_in_whitelist)
                 {
                     GUARDLOG(hook::log::IMPORT_ILLEGAL)
@@ -1658,7 +1691,10 @@ validateGuards(
                     last_import_number,
                     guardLog,
                     guardLogAccStr,
-                    rulesVersion);
+                    rulesVersion,
+                    utilVerifyImports.data(),
+                    static_cast<int>(utilVerifyImports.size()),
+                    pricePqVerify);
 
                 if (!valid)
                     return {};

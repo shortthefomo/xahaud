@@ -1100,6 +1100,24 @@ hook::apply(
         .module = nullptr,
         .api_ = nullptr};
 
+    // The stored fee is the guard's worst-case instruction count. A missing
+    // definition, a callback with no callback fee, or a zero fee leaves the
+    // budget at 0, and PQ verify refuses.
+    if (auto const sle = applyCtx.view().read(keylet::hookDefinition(hookHash)))
+    {
+        std::optional<STAmount> amount;
+        if (!isCallback && sle->isFieldPresent(sfFee))
+            amount = sle->getFieldAmount(sfFee);
+        else if (isCallback && sle->isFieldPresent(sfHookCallbackFee))
+            amount = sle->getFieldAmount(sfHookCallbackFee);
+        if (amount && amount->native())
+        {
+            auto const drops = amount->xrp().drops();
+            if (drops > 0)
+                hookCtx.pqVerifyBudget = static_cast<uint64_t>(drops);
+        }
+    }
+
     auto const& j = applyCtx.app.journal("View");
 
     HookExecutor executor{hookCtx};

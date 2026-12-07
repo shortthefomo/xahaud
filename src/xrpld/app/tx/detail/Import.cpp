@@ -29,6 +29,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Import.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/STValidation.h>
@@ -1051,8 +1052,15 @@ Import::preclaim(PreclaimContext const& ctx)
     {
         auto const& vlKeys = unlRep->getFieldArray(sfImportVLKeys);
         for (auto const& k : vlKeys)
-            if (PublicKey(k[sfPublicKey]) == pk)
+        {
+            // A non-classic entry must not reach PublicKey: that constructor
+            // aborts when publicKeyType rejects the slice.
+            auto const entry = k.getFieldVL(sfPublicKey);
+            if (!publicKeyType(makeSlice(entry)))
+                continue;
+            if (PublicKey(makeSlice(entry)) == pk)
                 return tesSUCCESS;
+        }
     }
 
     JLOG(ctx.j.warn()) << "Import: import vl key not recognized, bailing.";
@@ -1386,9 +1394,11 @@ Import::doApply()
             sleFees->setFieldU64(sfAccountCount, accIdx + 1);
         }
 
-        if (ctx_.tx.getSigningPubKey().empty() ||
-            calcAccountID(PublicKey(makeSlice(ctx_.tx.getSigningPubKey()))) !=
-                id)
+        // Hybrid and SLH-DSA masters hash the full on-wire key. PublicKey
+        // only accepts a classic key and aborts on anything else.
+        auto const signingKey = ctx_.tx.getSigningPubKey();
+        auto const signer = pq::accountFromKey(makeSlice(signingKey));
+        if (!signer || *signer != id)
         {
             // disable master unless the first Import is signed with master
             sle->setFieldU32(sfFlags, lsfDisableMaster);

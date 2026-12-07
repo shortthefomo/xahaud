@@ -236,8 +236,14 @@ Change::preclaim(PreclaimContext const& ctx)
             {
                 auto const& vlKeys = unlRep->getFieldArray(sfImportVLKeys);
                 for (auto const& k : vlKeys)
-                    if (PublicKey(k[sfPublicKey]) == pk)
+                {
+                    // PublicKey aborts unless the entry is a classic key.
+                    auto const entry = k.getFieldVL(sfPublicKey);
+                    if (!publicKeyType(makeSlice(entry)))
+                        continue;
+                    if (PublicKey(makeSlice(entry)) == pk)
                         return tesSUCCESS;
+                }
             }
 
             return telIMPORT_VL_KEY_NOT_RECOGNISED;
@@ -787,7 +793,8 @@ Change::activateXahauGenesis()
                 loggerStream,
                 "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
                 hook_api::getImportWhitelist(ctx_.view().rules()),
-                hook_api::getGuardRulesVersion(ctx_.view().rules()));
+                hook_api::getGuardRulesVersion(ctx_.view().rules()),
+                ctx_.view().rules().enabled(featurePQHybrid));
 
             if (!result)
             {
