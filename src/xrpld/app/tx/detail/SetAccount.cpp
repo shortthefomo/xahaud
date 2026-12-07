@@ -24,7 +24,7 @@
 #include <xrpl/protocol/AppLoader.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
-#include <xrpl/protocol/PublicKey.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/Quality.h>
 #include <xrpl/protocol/st.h>
 
@@ -353,15 +353,8 @@ SetAccount::doApply()
 
     bool const sigWithMaster{[&tx, &acct = account_]() {
         auto const spk = tx.getSigningPubKey();
-
-        if (publicKeyType(makeSlice(spk)))
-        {
-            PublicKey const signingPubKey(makeSlice(spk));
-
-            if (calcAccountID(signingPubKey) == acct)
-                return true;
-        }
-        return false;
+        auto const signer = pq::accountFromKey(makeSlice(spk));
+        return signer && *signer == acct;
     }()};
 
     //

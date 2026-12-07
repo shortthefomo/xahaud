@@ -38,6 +38,7 @@
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/JSONTxSignatures.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/TxFlags.h>
@@ -102,19 +103,128 @@ preflight0(PreflightContext const& ctx, std::uint32_t flagMask)
 }
 
 namespace detail {
+namespace {
+
+/** A recognized signing key, or an empty top-level key (multisign). */
+NotTEC
+screenSigningKey(
+    Slice key,
+    Slice signature,
+    Rules const& rules,
+    bool emptyKeyOk,
+    beast::Journal j)
+{
+    if (pq::publicKeyTooLarge(key) || pq::signatureTooLarge(signature))
+    {
+        JLOG(j.debug()) << "preflightCheckSigningKey: field too large";
+        return temBAD_SIGNATURE;
+    }
+
+    if (key.empty())
+    {
+        // tesSUCCESS and temBAD_SIGNATURE are different enums. A ternary
+        // decays to int, and NotTEC's int constructor is explicit.
+        if (emptyKeyOk)
+            return tesSUCCESS;
+        return temBAD_SIGNATURE;
+    }
+
+    auto const form = pq::keyForm(key);
+    bool const enabled = rules.enabled(featurePQHybrid);
+    switch (form)
+    {
+        case pq::KeyForm::Classic:
+            return tesSUCCESS;
+        case pq::KeyForm::Hybrid:
+        case pq::KeyForm::Slh: {
+            if (!enabled)
+            {
+                JLOG(j.debug())
+                    << "preflightCheckSigningKey: PQHybrid is disabled";
+                return temDISABLED;
+            }
+            auto const need = pq::expectedSignatureSize(form);
+            if (!need || signature.size() != *need)
+            {
+                JLOG(j.debug())
+                    << "preflightCheckSigningKey: wrong signature size";
+                return temBAD_SIGNATURE;
+            }
+            return tesSUCCESS;
+        }
+        case pq::KeyForm::Reserved:
+            if (!enabled)
+            {
+                JLOG(j.debug())
+                    << "preflightCheckSigningKey: PQHybrid is disabled";
+                return temDISABLED;
+            }
+            JLOG(j.debug()) << "preflightCheckSigningKey: reserved key type";
+            return temBAD_SIGNATURE;
+        default:
+            JLOG(j.debug()) << "preflightCheckSigningKey: invalid signing key";
+            return temBAD_SIGNATURE;
+    }
+}
+
+NotTEC
+screenSigningObject(
+    STObject const& object,
+    Rules const& rules,
+    bool emptyKeyOk,
+    beast::Journal j)
+{
+    Blob const signature = object.isFieldPresent(sfTxnSignature)
+        ? object.getFieldVL(sfTxnSignature)
+        : Blob{};
+    if (!object.isFieldPresent(sfSigningPubKey))
+    {
+        if (emptyKeyOk)
+            return tesSUCCESS;
+        return temBAD_SIGNATURE;
+    }
+    Blob const key = object.getFieldVL(sfSigningPubKey);
+    return screenSigningKey(
+        makeSlice(key), makeSlice(signature), rules, emptyKeyOk, j);
+}
+
+/**
+ * Account id of a classic key, or of a native PQ key while PQHybrid is on.
+ * Does not construct PublicKey.
+ */
+std::optional<AccountID>
+acceptedSigningAccount(Slice key, Rules const& rules)
+{
+    auto const form = pq::keyForm(key);
+    if (form != pq::KeyForm::Classic &&
+        !((form == pq::KeyForm::Hybrid || form == pq::KeyForm::Slh) &&
+          rules.enabled(featurePQHybrid)))
+        return std::nullopt;
+    return pq::accountFromKey(key);
+}
+
+}  // namespace
 
 /** Checks the validity of the transactor signing key.
  *
  * Normally called from preflight1.
  */
 NotTEC
-preflightCheckSigningKey(STObject const& sigObject, beast::Journal j)
+preflightCheckSigningKey(
+    STObject const& sigObject,
+    Rules const& rules,
+    beast::Journal j)
 {
-    if (auto const spk = sigObject.getFieldVL(sfSigningPubKey);
-        !spk.empty() && !publicKeyType(makeSlice(spk)))
+    if (auto const ret = screenSigningObject(sigObject, rules, true, j))
+        return ret;
+
+    if (!sigObject.isFieldPresent(sfSigners))
+        return tesSUCCESS;
+
+    for (auto const& signer : sigObject.getFieldArray(sfSigners))
     {
-        JLOG(j.debug()) << "preflightCheckSigningKey: invalid signing key";
-        return temBAD_SIGNATURE;
+        if (auto const ret = screenSigningObject(signer, rules, false, j))
+            return ret;
     }
     return tesSUCCESS;
 }
@@ -268,7 +378,8 @@ Transactor::preflight1(PreflightContext const& ctx, std::uint32_t flagMask)
             return temMALFORMED;
     }
 
-    if (auto const ret = detail::preflightCheckSigningKey(ctx.tx, ctx.j))
+    if (auto const ret =
+            detail::preflightCheckSigningKey(ctx.tx, ctx.rules, ctx.j))
         return ret;
 
     // An AccountTxnID field constrains transaction ordering more than the
@@ -1130,8 +1241,22 @@ NotTEC
 Transactor::checkSingleSign(PreclaimContext const& ctx)
 {
     // Check that the value in the signing key slot is a public key.
+    // A non-empty key that is not classic or native PQ is rejected, including
+    // during simulation, so PublicKey is never constructed for it.
     auto const pkSigner = ctx.tx.getSigningPubKey();
-    if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(pkSigner)))
+    auto const signerId = pkSigner.empty()
+        ? std::nullopt
+        : detail::acceptedSigningAccount(makeSlice(pkSigner), ctx.view.rules());
+    if (pkSigner.empty())
+    {
+        if (!(ctx.flags & tapDRY_RUN))
+        {
+            JLOG(ctx.j.trace())
+                << "checkSingleSign: signing public key type is unknown";
+            return tefBAD_AUTH;  // FIXME: should be better error!
+        }
+    }
+    else if (!signerId)
     {
         JLOG(ctx.j.trace())
             << "checkSingleSign: signing public key type is unknown";
@@ -1149,9 +1274,7 @@ Transactor::checkSingleSign(PreclaimContext const& ctx)
     XRPL_ASSERT(
         (ctx.flags & tapDRY_RUN) || !pkSigner.empty(),
         "ripple::Transactor::checkSingleSign : non-empty signer or simulation");
-    auto const idSigner = pkSigner.empty()
-        ? idAccount
-        : calcAccountID(PublicKey(makeSlice(pkSigner)));
+    auto const idSigner = pkSigner.empty() ? idAccount : *signerId;
     bool const isMasterDisabled = sleAccount->isFlag(lsfDisableMaster);
 
     if (ctx.view.rules().enabled(fixMasterKeyAsRegularKey))
@@ -1273,8 +1396,20 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
         // need to compute the accountID that is associated with the signer's
         // public key.
         auto const spk = txSigner.getFieldVL(sfSigningPubKey);
+        auto const signerId = spk.empty()
+            ? std::nullopt
+            : detail::acceptedSigningAccount(makeSlice(spk), ctx.view.rules());
 
-        if (!(ctx.flags & tapDRY_RUN) && !publicKeyType(makeSlice(spk)))
+        if (spk.empty())
+        {
+            if (!(ctx.flags & tapDRY_RUN))
+            {
+                JLOG(ctx.j.trace())
+                    << "checkMultiSign: signing public key type is unknown";
+                return tefBAD_SIGNATURE;
+            }
+        }
+        else if (!signerId)
         {
             JLOG(ctx.j.trace())
                 << "checkMultiSign: signing public key type is unknown";
@@ -1286,9 +1421,8 @@ Transactor::checkMultiSign(PreclaimContext const& ctx)
             (ctx.flags & tapDRY_RUN) || !spk.empty(),
             "ripple::Transactor::checkMultiSign : non-empty signer or "
             "simulation");
-        AccountID const signingAcctIDFromPubKey = spk.empty()
-            ? txSignerAcctID
-            : calcAccountID(PublicKey(makeSlice(spk)));
+        AccountID const signingAcctIDFromPubKey =
+            spk.empty() ? txSignerAcctID : *signerId;
 
         // Verify that the signingAcctID and the signingAcctIDFromPubKey
         // belong together.  Here are the rules:

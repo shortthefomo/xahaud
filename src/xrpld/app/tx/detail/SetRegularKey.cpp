@@ -20,6 +20,7 @@
 #include <xrpld/app/tx/detail/SetRegularKey.h>
 #include <xrpl/basics/Log.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/TxFlags.h>
 
 namespace ripple {
@@ -30,17 +31,15 @@ SetRegularKey::calculateBaseFee(ReadView const& view, STTx const& tx)
     auto const id = tx.getAccountID(sfAccount);
     auto const spk = tx.getSigningPubKey();
 
-    if (publicKeyType(makeSlice(spk)))
+    if (auto const signer = pq::accountFromKey(makeSlice(spk));
+        signer && *signer == id)
     {
-        if (calcAccountID(PublicKey(makeSlice(spk))) == id)
-        {
-            auto const sle = view.read(keylet::account(id));
+        auto const sle = view.read(keylet::account(id));
 
-            if (sle && (!(sle->getFlags() & lsfPasswordSpent)))
-            {
-                // flag is armed and they signed with the right account
-                return XRPAmount{0};
-            }
+        if (sle && (!(sle->getFlags() & lsfPasswordSpent)))
+        {
+            // flag is armed and they signed with the right account
+            return XRPAmount{0};
         }
     }
 

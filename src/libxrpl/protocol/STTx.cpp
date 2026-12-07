@@ -25,6 +25,7 @@
 #include <xrpl/json/to_string.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/HashPrefix.h>
+#include <xrpl/protocol/PQKey.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/STAccount.h>
@@ -155,6 +156,28 @@ STTx::getMentionedAccounts() const
     return list;
 }
 
+static bool
+verifyTxSignature(
+    Slice publicKey,
+    Slice message,
+    Slice signature,
+    bool fullyCanonical,
+    Rules const& rules)
+{
+    if (publicKeyType(publicKey))
+    {
+        return ripple::verify(
+            PublicKey{publicKey}, message, signature, fullyCanonical);
+    }
+
+    auto const form = pq::keyForm(publicKey);
+    if ((form != pq::KeyForm::Hybrid && form != pq::KeyForm::Slh) ||
+        !rules.enabled(featurePQHybrid))
+        return false;
+
+    return pq::verify(publicKey, message, signature);
+}
+
 static Blob
 getSigningData(STTx const& that)
 {
@@ -238,7 +261,7 @@ STTx::checkSign(
         Blob const& signingPubKey = getFieldVL(sfSigningPubKey);
         return signingPubKey.empty()
             ? checkMultiSign(requireCanonicalSig, rules)
-            : checkSingleSign(requireCanonicalSig);
+            : checkSingleSign(requireCanonicalSig, rules);
     }
     catch (std::exception const&)
     {
@@ -326,7 +349,9 @@ STTx::getMetaSQL(
 }
 
 Expected<void, std::string>
-STTx::checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const
+STTx::checkSingleSign(
+    RequireFullyCanonicalSig requireCanonicalSig,
+    Rules const& rules) const
 {
     // We don't allow both a non-empty sfSigningPubKey and an sfSigners.
     // That would allow the transaction to be signed two ways.  So if both
@@ -344,19 +369,17 @@ STTx::checkSingleSign(RequireFullyCanonicalSig requireCanonicalSig) const
         bool const fullyCanonical = (getFlags() & tfFullyCanonicalSig) ||
             (requireCanonicalSig == RequireFullyCanonicalSig::yes);
 
-        auto const spk = getFieldVL(sfSigningPubKey);
+        Blob const spk = getFieldVL(sfSigningPubKey);
+        Blob const signature = getFieldVL(sfTxnSignature);
+        Blob const data = getSigningData(*this);
 
-        if (publicKeyType(makeSlice(spk)))
-        {
-            Blob const signature = getFieldVL(sfTxnSignature);
-            Blob const data = getSigningData(*this);
-
-            validSig = isWildcardNetwork ||
-                verify(PublicKey(makeSlice(spk)),
+        validSig = isWildcardNetwork ||
+            verifyTxSignature(
+                       makeSlice(spk),
                        makeSlice(data),
                        makeSlice(signature),
-                       fullyCanonical);
-        }
+                       fullyCanonical,
+                       rules);
     }
     catch (std::exception const&)
     {
@@ -435,19 +458,17 @@ STTx::checkMultiSign(
             Serializer s = dataStart;
             finishMultiSigningData(accountID, s);
 
-            auto spk = signer.getFieldVL(sfSigningPubKey);
+            Blob const spk = signer.getFieldVL(sfSigningPubKey);
+            Blob const signature = signer.getFieldVL(sfTxnSignature);
 
-            if (publicKeyType(makeSlice(spk)))
-            {
-                Blob const signature = signer.getFieldVL(sfTxnSignature);
-
-                // wildcard network gets a free pass
-                validSig = isWildcardNetwork ||
-                    verify(PublicKey(makeSlice(spk)),
+            // wildcard network gets a free pass
+            validSig = isWildcardNetwork ||
+                verifyTxSignature(
+                           makeSlice(spk),
                            s.slice(),
                            makeSlice(signature),
-                           fullyCanonical);
-            }
+                           fullyCanonical,
+                           rules);
         }
         catch (std::exception const&)
         {
