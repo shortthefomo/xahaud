@@ -1,0 +1,310 @@
+--- a/table/block_based/block_based_table_builder.cc
++++ b/table/block_based/block_based_table_builder.cc
+@@ -398,148 +398,11 @@
+   }
+ 
+   Rep(const BlockBasedTableOptions& table_opt, const TableBuilderOptions& tbo,
+-      WritableFileWriter* f)
+-      : ioptions(tbo.ioptions),
+-        moptions(tbo.moptions),
+-        table_options(table_opt),
+-        internal_comparator(tbo.internal_comparator),
+-        file(f),
+-        offset(0),
+-        alignment(table_options.block_align
+-                      ? std::min(static_cast<size_t>(table_options.block_size),
+-                                 kDefaultPageSize)
+-                      : 0),
+-        data_block(table_options.block_restart_interval,
+-                   table_options.use_delta_encoding,
+-                   false /* use_value_delta_encoding */,
+-                   tbo.internal_comparator.user_comparator()
+-                           ->CanKeysWithDifferentByteContentsBeEqual()
+-                       ? BlockBasedTableOptions::kDataBlockBinarySearch
+-                       : table_options.data_block_index_type,
+-                   table_options.data_block_hash_table_util_ratio),
+-        range_del_block(1 /* block_restart_interval */),
+-        internal_prefix_transform(tbo.moptions.prefix_extractor.get()),
+-        compression_type(tbo.compression_type),
+-        sample_for_compression(tbo.moptions.sample_for_compression),
+-        compressible_input_data_bytes(0),
+-        uncompressible_input_data_bytes(0),
+-        sampled_input_data_bytes(0),
+-        sampled_output_slow_data_bytes(0),
+-        sampled_output_fast_data_bytes(0),
+-        compression_opts(tbo.compression_opts),
+-        compression_dict(),
+-        compression_ctxs(tbo.compression_opts.parallel_threads),
+-        verify_ctxs(tbo.compression_opts.parallel_threads),
+-        verify_dict(),
+-        state((tbo.compression_opts.max_dict_bytes > 0) ? State::kBuffered
+-                                                        : State::kUnbuffered),
+-        use_delta_encoding_for_index_values(table_opt.format_version >= 4 &&
+-                                            !table_opt.block_align),
+-        reason(tbo.reason),
+-        flush_block_policy(
+-            table_options.flush_block_policy_factory->NewFlushBlockPolicy(
+-                table_options, data_block)),
+-        status_ok(true),
+-        io_status_ok(true) {
+-    if (tbo.target_file_size == 0) {
+-      buffer_limit = compression_opts.max_dict_buffer_bytes;
+-    } else if (compression_opts.max_dict_buffer_bytes == 0) {
+-      buffer_limit = tbo.target_file_size;
+-    } else {
+-      buffer_limit = std::min(tbo.target_file_size,
+-                              compression_opts.max_dict_buffer_bytes);
+-    }
+-    if (table_options.no_block_cache || table_options.block_cache == nullptr) {
+-      compression_dict_buffer_cache_res_mgr.reset(nullptr);
+-    } else {
+-      compression_dict_buffer_cache_res_mgr.reset(
+-          new CacheReservationManager(table_options.block_cache));
+-    }
+-    for (uint32_t i = 0; i < compression_opts.parallel_threads; i++) {
+-      compression_ctxs[i].reset(new CompressionContext(compression_type));
+-    }
+-    if (table_options.index_type ==
+-        BlockBasedTableOptions::kTwoLevelIndexSearch) {
+-      p_index_builder_ = PartitionedIndexBuilder::CreateIndexBuilder(
+-          &internal_comparator, use_delta_encoding_for_index_values,
+-          table_options);
+-      index_builder.reset(p_index_builder_);
+-    } else {
+-      index_builder.reset(IndexBuilder::CreateIndexBuilder(
+-          table_options.index_type, &internal_comparator,
+-          &this->internal_prefix_transform, use_delta_encoding_for_index_values,
+-          table_options));
+-    }
+-    if (ioptions.optimize_filters_for_hits && tbo.is_bottommost) {
+-      // Apply optimize_filters_for_hits setting here when applicable by
+-      // skipping filter generation
+-      filter_builder.reset();
+-    } else if (tbo.skip_filters) {
+-      // For SstFileWriter skip_filters
+-      filter_builder.reset();
+-    } else if (!table_options.filter_policy) {
+-      // Null filter_policy -> no filter
+-      filter_builder.reset();
+-    } else {
+-      FilterBuildingContext filter_context(table_options);
++      WritableFileWriter* f);
+ 
+-      filter_context.info_log = ioptions.logger;
+-      filter_context.column_family_name = tbo.column_family_name;
+-      filter_context.reason = reason;
+-
+-      // Only populate other fields if known to be in LSM rather than
+-      // generating external SST file
+-      if (reason != TableFileCreationReason::kMisc) {
+-        filter_context.compaction_style = ioptions.compaction_style;
+-        filter_context.num_levels = ioptions.num_levels;
+-        filter_context.level_at_creation = tbo.level_at_creation;
+-        filter_context.is_bottommost = tbo.is_bottommost;
+-        assert(filter_context.level_at_creation < filter_context.num_levels);
+-      }
+-
+-      filter_builder.reset(CreateFilterBlockBuilder(
+-          ioptions, moptions, filter_context,
+-          use_delta_encoding_for_index_values, p_index_builder_));
+-    }
+-
+-    assert(tbo.int_tbl_prop_collector_factories);
+-    for (auto& factory : *tbo.int_tbl_prop_collector_factories) {
+-      assert(factory);
+-
+-      table_properties_collectors.emplace_back(
+-          factory->CreateIntTblPropCollector(tbo.column_family_id,
+-                                             tbo.level_at_creation));
+-    }
+-    table_properties_collectors.emplace_back(
+-        new BlockBasedTablePropertiesCollector(
+-            table_options.index_type, table_options.whole_key_filtering,
+-            moptions.prefix_extractor != nullptr));
+-    const Comparator* ucmp = tbo.internal_comparator.user_comparator();
+-    assert(ucmp);
+-    if (ucmp->timestamp_size() > 0) {
+-      table_properties_collectors.emplace_back(
+-          new TimestampTablePropertiesCollector(ucmp));
+-    }
+-    if (table_options.verify_compression) {
+-      for (uint32_t i = 0; i < compression_opts.parallel_threads; i++) {
+-        verify_ctxs[i].reset(new UncompressionContext(compression_type));
+-      }
+-    }
+-
+-    // These are only needed for populating table properties
+-    props.column_family_id = tbo.column_family_id;
+-    props.column_family_name = tbo.column_family_name;
+-    props.creation_time = tbo.creation_time;
+-    props.oldest_key_time = tbo.oldest_key_time;
+-    props.file_creation_time = tbo.file_creation_time;
+-    props.orig_file_number = tbo.cur_file_num;
+-    props.db_id = tbo.db_id;
+-    props.db_session_id = tbo.db_session_id;
+-    props.db_host_id = ioptions.db_host_id;
+-    if (!ReifyDbHostIdProperty(ioptions.env, &props.db_host_id).ok()) {
+-      ROCKS_LOG_INFO(ioptions.logger, "db_host_id property will not be set");
+-    }
+-  }
++  // Defined after ParallelCompressionRep is complete. libc++ instantiates
++  // unique_ptr's destructor at the constructor when ~Rep is implicit.
++  ~Rep();
+ 
+   Rep(const Rep&) = delete;
+   Rep& operator=(const Rep&) = delete;
+@@ -863,6 +726,154 @@
+   }
+ };
+ 
++BlockBasedTableBuilder::Rep::~Rep() = default;
++
++BlockBasedTableBuilder::Rep::Rep(
++    const BlockBasedTableOptions& table_opt, const TableBuilderOptions& tbo,
++    WritableFileWriter* f)
++      : ioptions(tbo.ioptions),
++        moptions(tbo.moptions),
++        table_options(table_opt),
++        internal_comparator(tbo.internal_comparator),
++        file(f),
++        offset(0),
++        alignment(table_options.block_align
++                      ? std::min(static_cast<size_t>(table_options.block_size),
++                                 kDefaultPageSize)
++                      : 0),
++        data_block(table_options.block_restart_interval,
++                   table_options.use_delta_encoding,
++                   false /* use_value_delta_encoding */,
++                   tbo.internal_comparator.user_comparator()
++                           ->CanKeysWithDifferentByteContentsBeEqual()
++                       ? BlockBasedTableOptions::kDataBlockBinarySearch
++                       : table_options.data_block_index_type,
++                   table_options.data_block_hash_table_util_ratio),
++        range_del_block(1 /* block_restart_interval */),
++        internal_prefix_transform(tbo.moptions.prefix_extractor.get()),
++        compression_type(tbo.compression_type),
++        sample_for_compression(tbo.moptions.sample_for_compression),
++        compressible_input_data_bytes(0),
++        uncompressible_input_data_bytes(0),
++        sampled_input_data_bytes(0),
++        sampled_output_slow_data_bytes(0),
++        sampled_output_fast_data_bytes(0),
++        compression_opts(tbo.compression_opts),
++        compression_dict(),
++        compression_ctxs(tbo.compression_opts.parallel_threads),
++        verify_ctxs(tbo.compression_opts.parallel_threads),
++        verify_dict(),
++        state((tbo.compression_opts.max_dict_bytes > 0) ? State::kBuffered
++                                                        : State::kUnbuffered),
++        use_delta_encoding_for_index_values(table_opt.format_version >= 4 &&
++                                            !table_opt.block_align),
++        reason(tbo.reason),
++        flush_block_policy(
++            table_options.flush_block_policy_factory->NewFlushBlockPolicy(
++                table_options, data_block)),
++        status_ok(true),
++        io_status_ok(true) {
++    if (tbo.target_file_size == 0) {
++      buffer_limit = compression_opts.max_dict_buffer_bytes;
++    } else if (compression_opts.max_dict_buffer_bytes == 0) {
++      buffer_limit = tbo.target_file_size;
++    } else {
++      buffer_limit = std::min(tbo.target_file_size,
++                              compression_opts.max_dict_buffer_bytes);
++    }
++    if (table_options.no_block_cache || table_options.block_cache == nullptr) {
++      compression_dict_buffer_cache_res_mgr.reset(nullptr);
++    } else {
++      compression_dict_buffer_cache_res_mgr.reset(
++          new CacheReservationManager(table_options.block_cache));
++    }
++    for (uint32_t i = 0; i < compression_opts.parallel_threads; i++) {
++      compression_ctxs[i].reset(new CompressionContext(compression_type));
++    }
++    if (table_options.index_type ==
++        BlockBasedTableOptions::kTwoLevelIndexSearch) {
++      p_index_builder_ = PartitionedIndexBuilder::CreateIndexBuilder(
++          &internal_comparator, use_delta_encoding_for_index_values,
++          table_options);
++      index_builder.reset(p_index_builder_);
++    } else {
++      index_builder.reset(IndexBuilder::CreateIndexBuilder(
++          table_options.index_type, &internal_comparator,
++          &this->internal_prefix_transform, use_delta_encoding_for_index_values,
++          table_options));
++    }
++    if (ioptions.optimize_filters_for_hits && tbo.is_bottommost) {
++      // Apply optimize_filters_for_hits setting here when applicable by
++      // skipping filter generation
++      filter_builder.reset();
++    } else if (tbo.skip_filters) {
++      // For SstFileWriter skip_filters
++      filter_builder.reset();
++    } else if (!table_options.filter_policy) {
++      // Null filter_policy -> no filter
++      filter_builder.reset();
++    } else {
++      FilterBuildingContext filter_context(table_options);
++
++      filter_context.info_log = ioptions.logger;
++      filter_context.column_family_name = tbo.column_family_name;
++      filter_context.reason = reason;
++
++      // Only populate other fields if known to be in LSM rather than
++      // generating external SST file
++      if (reason != TableFileCreationReason::kMisc) {
++        filter_context.compaction_style = ioptions.compaction_style;
++        filter_context.num_levels = ioptions.num_levels;
++        filter_context.level_at_creation = tbo.level_at_creation;
++        filter_context.is_bottommost = tbo.is_bottommost;
++        assert(filter_context.level_at_creation < filter_context.num_levels);
++      }
++
++      filter_builder.reset(CreateFilterBlockBuilder(
++          ioptions, moptions, filter_context,
++          use_delta_encoding_for_index_values, p_index_builder_));
++    }
++
++    assert(tbo.int_tbl_prop_collector_factories);
++    for (auto& factory : *tbo.int_tbl_prop_collector_factories) {
++      assert(factory);
++
++      table_properties_collectors.emplace_back(
++          factory->CreateIntTblPropCollector(tbo.column_family_id,
++                                             tbo.level_at_creation));
++    }
++    table_properties_collectors.emplace_back(
++        new BlockBasedTablePropertiesCollector(
++            table_options.index_type, table_options.whole_key_filtering,
++            moptions.prefix_extractor != nullptr));
++    const Comparator* ucmp = tbo.internal_comparator.user_comparator();
++    assert(ucmp);
++    if (ucmp->timestamp_size() > 0) {
++      table_properties_collectors.emplace_back(
++          new TimestampTablePropertiesCollector(ucmp));
++    }
++    if (table_options.verify_compression) {
++      for (uint32_t i = 0; i < compression_opts.parallel_threads; i++) {
++        verify_ctxs[i].reset(new UncompressionContext(compression_type));
++      }
++    }
++
++    // These are only needed for populating table properties
++    props.column_family_id = tbo.column_family_id;
++    props.column_family_name = tbo.column_family_name;
++    props.creation_time = tbo.creation_time;
++    props.oldest_key_time = tbo.oldest_key_time;
++    props.file_creation_time = tbo.file_creation_time;
++    props.orig_file_number = tbo.cur_file_num;
++    props.db_id = tbo.db_id;
++    props.db_session_id = tbo.db_session_id;
++    props.db_host_id = ioptions.db_host_id;
++    if (!ReifyDbHostIdProperty(ioptions.env, &props.db_host_id).ok()) {
++      ROCKS_LOG_INFO(ioptions.logger, "db_host_id property will not be set");
++    }
++  }
++
++
+ BlockBasedTableBuilder::BlockBasedTableBuilder(
+     const BlockBasedTableOptions& table_options, const TableBuilderOptions& tbo,
+     WritableFileWriter* file) {

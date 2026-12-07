@@ -20,6 +20,13 @@ patches:
     - patch_file: "patches/6.29.5-0002-exclude-thirdparty.patch"
       patch_description: "Do not include thirdparty.inc"
       patch_type: "portability"
+    - patch_file: "patches/6.29.5-0003-out-of-line-base-delta-iterator-dtor.patch"
+      patch_description: "Define BaseDeltaIterator's destructor out of line so libc++ can delete complete types"
+      patch_type: "portability"
+      patch_source: "https://github.com/facebook/rocksdb/blob/main/utilities/write_batch_with_index/write_batch_with_index_internal.cc"
+    - patch_file: "patches/6.29.5-0004-out-of-line-table-builder-rep.patch"
+      patch_description: "Define BlockBasedTableBuilder::Rep after ParallelCompressionRep is complete"
+      patch_type: "portability"
   "6.27.3":
     - patch_file: "patches/6.27.3-0001-add-include-cstdint-for-gcc-13.patch"
       patch_description: "Fix build with gcc 13 by including cstdint"

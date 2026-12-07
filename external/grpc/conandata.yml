@@ -1,0 +1,22 @@
+patches:
+  1.50.1:
+  - patch_file: patches/v1.50.x/001-disable-cppstd-override.patch
+  - patch_file: patches/v1.50.x/002-include-type-traits.patch
+    patch_description: "Include <type_traits> so std::has_virtual_destructor is visible on libc++ 21"
+    patch_type: portability
+  - patch_file: patches/v1.50.x/003-callseqfactory-template-keyword.patch
+    patch_description: "Drop the template keyword on CallSeqFactory; clang 21 requires a template argument list after template"
+    patch_type: portability
+  - patch_file: patches/v1.50.x/004-out-of-line-set-config-fetcher.patch
+    patch_description: "Define Server::set_config_fetcher out of line so unique_ptr deletes a complete grpc_server_config_fetcher"
+    patch_type: portability
+  - patch_file: patches/v1.50.x/005-include-type-traits-for-aligned-storage.patch
+    patch_description: "Include <type_traits> so std::aligned_storage is declared on libc++ 21"
+    patch_type: portability
+  - patch_file: patches/v1.50.x/006-out-of-line-registered-method.patch
+    patch_description: "Define RegisteredMethod after RequestMatcherInterface is complete so libc++ can delete the matcher"
+    patch_type: portability
+sources:
+  1.50.1:
+    sha256: fb1ed98eb3555877d55eb2b948caca44bc8601c6704896594de81558639709ef
+    url: https://github.com/grpc/grpc/archive/v1.50.1.tar.gz

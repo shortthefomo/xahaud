@@ -1,0 +1,11 @@
+--- a/src/core/lib/promise/detail/basic_seq.h	2026-12-07 17:05:48
++++ b/src/core/lib/promise/detail/basic_seq.h
+@@ -496,7 +496,7 @@
+           cur_ = next;
+           state_.~State();
+           Construct(&state_,
+-                    Traits::template CallSeqFactory(f_, *cur_, std::move(arg)));
++                    Traits::CallSeqFactory(f_, *cur_, std::move(arg)));
+           return PollNonEmpty();
+         });
+   }

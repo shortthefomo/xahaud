@@ -192,8 +192,19 @@ It does not override paths to dependencies when building with Visual Studio.
    conan export --version 6.29.5 external/rocksdb
    ```
 
+Export our [Conan recipe for gRPC](./external/grpc).
+It is the 1.50.1 recipe with the portability patches this tree needs
+for Apple clang 21 and libc++. Conan Center's binary does not match
+that compiler, so install builds this export from source.
+
+   ```
+   conan export --version 1.50.1 external/grpc
+   ```
+
 Export our [Conan recipe for SOCI](./external/soci).
 It patches their CMake to correctly import its dependencies.
+The build also passes `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`, because
+SOCI 4.0.3 still declares `cmake_minimum_required(VERSION 2.8)`.
 
    ```
    conan export external/soci --version 4.0.3 --user xahaud --channel stable

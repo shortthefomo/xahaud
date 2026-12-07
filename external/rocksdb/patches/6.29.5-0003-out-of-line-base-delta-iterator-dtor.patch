@@ -1,0 +1,22 @@
+--- a/utilities/write_batch_with_index/write_batch_with_index_internal.h
++++ b/utilities/write_batch_with_index/write_batch_with_index_internal.h
+@@ -40,7 +40,7 @@ class BaseDeltaIterator : public Iterator {
+                     const Comparator* comparator,
+                     const ReadOptions* read_options = nullptr);
+ 
+-  ~BaseDeltaIterator() override {}
++  ~BaseDeltaIterator() override;
+ 
+   bool Valid() const override;
+   void SeekToFirst() override;
+--- a/utilities/write_batch_with_index/write_batch_with_index_internal.cc
++++ b/utilities/write_batch_with_index/write_batch_with_index_internal.cc
+@@ -35,6 +35,8 @@ BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
+                                         : nullptr) {
+   wbwii_.reset(new WriteBatchWithIndexInternal(column_family));
+ }
++
++BaseDeltaIterator::~BaseDeltaIterator() = default;
+ 
+ bool BaseDeltaIterator::Valid() const {
+   return status_.ok() ? (current_at_base_ ? BaseValid() : DeltaValid()) : false;

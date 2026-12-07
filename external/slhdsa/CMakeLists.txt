@@ -12,8 +12,10 @@ add_library(xahau_slhdsa STATIC
 )
 add_library(xahau::slhdsa ALIAS xahau_slhdsa)
 
+include(GNUInstallDirs)
 target_include_directories(xahau_slhdsa PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 set_target_properties(xahau_slhdsa PROPERTIES
@@ -22,3 +24,16 @@ set_target_properties(xahau_slhdsa PROPERTIES
   C_EXTENSIONS OFF
 )
 target_compile_options(xahau_slhdsa PRIVATE -w)
+
+# crypto links this publicly, so the target has to be in an export set.
+install(
+  TARGETS xahau_slhdsa
+  EXPORT xahau_slhdsa-exports
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+)
+install(
+  EXPORT xahau_slhdsa-exports
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/xahau_slhdsa"
+  FILE xahau_slhdsa-targets.cmake
+  NAMESPACE xahau::
+)

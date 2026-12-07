@@ -1,0 +1,30 @@
+--- a/src/core/lib/surface/server.h
++++ b/src/core/lib/surface/server.h
+@@ -140,10 +140,10 @@
+     return config_fetcher_.get();
+   }
+ 
++  // Defined in server.cc. The inline body instantiated unique_ptr's
++  // deleter while grpc_server_config_fetcher was still incomplete.
+   void set_config_fetcher(
+-      std::unique_ptr<grpc_server_config_fetcher> config_fetcher) {
+-    config_fetcher_ = std::move(config_fetcher);
+-  }
++      std::unique_ptr<grpc_server_config_fetcher> config_fetcher);
+ 
+   bool HasOpenConnections() ABSL_LOCKS_EXCLUDED(mu_global_);
+ 
+--- a/src/core/lib/surface/server.cc
++++ b/src/core/lib/surface/server.cc
+@@ -551,6 +551,11 @@
+   }
+ }
+ 
++void Server::set_config_fetcher(
++    std::unique_ptr<grpc_server_config_fetcher> config_fetcher) {
++  config_fetcher_ = std::move(config_fetcher);
++}
++
+ void Server::AddListener(OrphanablePtr<ListenerInterface> listener) {
+   channelz::ListenSocketNode* listen_socket_node =
+       listener->channelz_listen_socket_node();

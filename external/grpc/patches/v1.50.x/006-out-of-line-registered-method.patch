@@ -1,0 +1,40 @@
+--- a/src/core/lib/surface/server.cc
++++ b/src/core/lib/surface/server.cc
+@@ -123,14 +123,12 @@
+   RegisteredMethod(
+       const char* method_arg, const char* host_arg,
+       grpc_server_register_method_payload_handling payload_handling_arg,
+-      uint32_t flags_arg)
+-      : method(method_arg == nullptr ? "" : method_arg),
+-        host(host_arg == nullptr ? "" : host_arg),
+-        payload_handling(payload_handling_arg),
+-        flags(flags_arg) {}
++      uint32_t flags_arg);
++  // Defined below, after RequestMatcherInterface is complete. libc++
++  // instantiates unique_ptr's destructor from the constructor and from
++  // ~RegisteredMethod.
++  ~RegisteredMethod();
+ 
+-  ~RegisteredMethod() = default;
+-
+   const std::string method;
+   const std::string host;
+   const grpc_server_register_method_payload_handling payload_handling;
+@@ -190,6 +188,17 @@
+   virtual Server* server() const = 0;
+ };
+ 
++Server::RegisteredMethod::RegisteredMethod(
++    const char* method_arg, const char* host_arg,
++    grpc_server_register_method_payload_handling payload_handling_arg,
++    uint32_t flags_arg)
++    : method(method_arg == nullptr ? "" : method_arg),
++      host(host_arg == nullptr ? "" : host_arg),
++      payload_handling(payload_handling_arg),
++      flags(flags_arg) {}
++
++Server::RegisteredMethod::~RegisteredMethod() = default;
++
+ // The RealRequestMatcher is an implementation of RequestMatcherInterface that
+ // actually uses all the features of RequestMatcherInterface: expecting the
+ // application to explicitly request RPCs and then matching those to incoming

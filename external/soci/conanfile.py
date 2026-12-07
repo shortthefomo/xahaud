@@ -131,7 +131,10 @@ class SociConan(ConanFile):
     def build(self):
         apply_conandata_patches(self)
         cmake = CMake(self)
-        cmake.configure()
+        # SOCI 4.0.3 declares cmake_minimum_required(VERSION 2.8) before
+        # project(), so a toolchain variable is too late. CMake 4 requires
+        # this on the command line.
+        cmake.configure(variables={"CMAKE_POLICY_VERSION_MINIMUM": "3.5"})
         cmake.build()
 
     def package(self):
