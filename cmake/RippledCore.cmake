@@ -99,7 +99,13 @@ add_module(xrpl json)
 target_link_libraries(xrpl.libxrpl.json PUBLIC xrpl.libxrpl.basics)
 
 add_module(xrpl crypto)
-target_link_libraries(xrpl.libxrpl.crypto PUBLIC xrpl.libxrpl.basics)
+target_link_libraries(xrpl.libxrpl.crypto PUBLIC
+  xrpl.libxrpl.basics
+  xahau::mldsa44
+  xahau::slhdsa
+)
+set_source_files_properties(src/libxrpl/crypto/PQSig.cpp
+  PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 
 add_module(xrpl hook)
 target_link_libraries(xrpl.libxrpl.hook PUBLIC xrpl.libxrpl.basics)
@@ -220,6 +226,9 @@ if(xrpld)
       src/test/rpc/ValidatorRPC_test.cpp
       src/test/ledger/Invariants_test.cpp
       PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+    set_source_files_properties(src/test/crypto/PQSig_test.cpp
+      PROPERTIES
+        COMPILE_DEFINITIONS "XAHAU_ACVP_DIR=\"${CMAKE_SOURCE_DIR}/external/acvp\"")
   endif()
 endif()
 

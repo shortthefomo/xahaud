@@ -54,6 +54,8 @@ test.core > test.unit_test
 test.core > xrpl.basics
 test.core > xrpld.core
 test.core > xrpl.server
+test.crypto > xrpl.basics
+test.crypto > xrpl.json
 test.csf > xrpl.basics
 test.csf > xrpld.consensus
 test.csf > xrpl.json
