@@ -253,6 +253,21 @@ sign(Slice publicKey, Secret const& secret, Slice message, Blob& signature);
 [[nodiscard]] bool
 verify(Slice publicKey, Slice message, Slice signature);
 
+/** Hits and misses of the PQ verification cache. Classic verifies are omitted.
+ */
+struct VerifyCacheCounts
+{
+    std::uint64_t hits{0};
+    std::uint64_t misses{0};
+};
+
+[[nodiscard]] VerifyCacheCounts
+verifyCacheCounts() noexcept;
+
+/** Zero the counters. Does not drop cached results. */
+void
+resetVerifyCacheCounts() noexcept;
+
 }  // namespace ripple::pq
 
 #endif

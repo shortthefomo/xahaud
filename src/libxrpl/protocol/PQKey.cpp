@@ -25,6 +25,7 @@
 #include <ed25519.h>
 #include <xahau_pq_random.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -405,6 +406,9 @@ secretSize(KeyForm form) noexcept
     }
 }
 
+std::atomic<std::uint64_t> verifyCacheHits{0};
+std::atomic<std::uint64_t> verifyCacheMisses{0};
+
 }  // namespace
 
 KeyForm
@@ -672,11 +676,30 @@ verify(Slice publicKey, Slice message, Slice signature)
     auto const type = cacheType(form);
     auto const id = verifyId(publicKey, signature, message);
     if (auto const cached = verifyCache().find(type, id))
+    {
+        verifyCacheHits.fetch_add(1, std::memory_order_relaxed);
         return *cached;
+    }
 
     bool const ok = verifyUncached(form, publicKey, message, signature);
     verifyCache().store(type, id, ok);
+    verifyCacheMisses.fetch_add(1, std::memory_order_relaxed);
     return ok;
+}
+
+VerifyCacheCounts
+verifyCacheCounts() noexcept
+{
+    return {
+        verifyCacheHits.load(std::memory_order_relaxed),
+        verifyCacheMisses.load(std::memory_order_relaxed)};
+}
+
+void
+resetVerifyCacheCounts() noexcept
+{
+    verifyCacheHits.store(0, std::memory_order_relaxed);
+    verifyCacheMisses.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace ripple::pq

@@ -388,6 +388,98 @@ class PQKey_test : public beast::unit_test::suite
         BEAST_EXPECT(pq::accountFromKey(makeSlice(keys->publicKey)));
     }
 
+    void
+    testVerifyCache()
+    {
+        testcase("verification cache");
+
+        pq::resetVerifyCacheCounts();
+
+        auto const [pk, sk] = generateKeyPair(KeyType::ed25519, randomSeed());
+        std::string const classicText{"classic-cache"};
+        auto const classicMessage = makeSlice(classicText);
+        auto const classicSig = ripple::sign(pk, sk, classicMessage);
+        BEAST_EXPECT(pq::verify(pk.slice(), classicMessage, classicSig));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 0 && counts.misses == 0);
+        }
+
+        auto keys = pq::generateHybrid();
+        if (!BEAST_EXPECT(keys && keys->secret))
+            return;
+        std::string const text{"cache-message"};
+        auto const message = makeSlice(text);
+        Blob sig;
+        if (!BEAST_EXPECT(pq::sign(
+                makeSlice(keys->publicKey), keys->secret, message, sig)))
+            return;
+
+        pq::resetVerifyCacheCounts();
+        BEAST_EXPECT(
+            pq::verify(makeSlice(keys->publicKey), message, makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 0 && counts.misses == 1);
+        }
+
+        BEAST_EXPECT(
+            pq::verify(makeSlice(keys->publicKey), message, makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 1 && counts.misses == 1);
+        }
+
+        // A middle byte keeps the hybrid shape. The cached success must not
+        // be returned for a different key, signature, or message.
+        auto badKey = keys->publicKey;
+        badKey[1] ^= 0x01;
+        BEAST_EXPECT(pq::keyForm(makeSlice(badKey)) == pq::KeyForm::Hybrid);
+        BEAST_EXPECT(!pq::verify(makeSlice(badKey), message, makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 1 && counts.misses == 2);
+        }
+        BEAST_EXPECT(!pq::verify(makeSlice(badKey), message, makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 2 && counts.misses == 2);
+        }
+
+        auto badSig = sig;
+        badSig[10] ^= 0x01;
+        BEAST_EXPECT(badSig.size() == pq::hybridSignatureSize);
+        BEAST_EXPECT(!pq::verify(
+            makeSlice(keys->publicKey), message, makeSlice(badSig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 2 && counts.misses == 3);
+        }
+
+        std::string const other{"cache-message-other"};
+        BEAST_EXPECT(!pq::verify(
+            makeSlice(keys->publicKey), makeSlice(other), makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 2 && counts.misses == 4);
+        }
+
+        BEAST_EXPECT(
+            pq::verify(makeSlice(keys->publicKey), message, makeSlice(sig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 3 && counts.misses == 4);
+        }
+
+        Blob shortSig(64, 1);
+        BEAST_EXPECT(!pq::verify(
+            makeSlice(keys->publicKey), message, makeSlice(shortSig)));
+        {
+            auto const counts = pq::verifyCacheCounts();
+            BEAST_EXPECT(counts.hits == 3 && counts.misses == 4);
+        }
+    }
+
 public:
     void
     run() override
@@ -396,6 +488,7 @@ public:
         testAmendment();
         testClassic();
         testHybrid();
+        testVerifyCache();
         testMlDsa();
         testSlh();
     }
