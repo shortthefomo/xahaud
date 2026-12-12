@@ -27,6 +27,7 @@
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/nodestore/NodeObject.h>
+#include <xrpld/nodestore/detail/DatabaseGenerationalImp.h>
 #include <xrpld/nodestore/detail/DatabaseRotatingImp.h>
 #include <xrpl/beast/utility/temp_dir.h>
 #include <xrpl/protocol/digest.h>
@@ -65,6 +66,22 @@ class SHAMapStore_test : public beast::unit_test::suite
         auto& section = cfg->section(ConfigSection::nodeDatabase());
         section.set("type", "memory");
         section.set("path", path);
+        return cfg;
+    }
+
+    // Online delete on the mmap backend, which is generational by default:
+    // young generations plus a cold-state store.
+    static auto
+    onlineDeleteGenerational(
+        std::unique_ptr<Config> cfg,
+        std::string const& path)
+    {
+        cfg = onlineDelete(std::move(cfg));
+        auto& section = cfg->section(ConfigSection::nodeDatabase());
+        section.set("type", "mmap");
+        section.set("path", path);
+        section.set("mmap_segment_mb", "1");
+        section.set("mmap_initial_slots", "1024");
         return cfg;
     }
 
@@ -427,6 +444,168 @@ public:
         ledgerCheck(env, deleteInterval + 1, lastRotated);
         BEAST_EXPECT(lastRotated != store.getLastRotated());
     }
+
+#if defined(__linux__) || defined(__APPLE__)
+    void
+    testGenerational()
+    {
+        testcase("generational online_delete (mmap young generations + cold)");
+        using namespace jtx;
+
+        beast::temp_dir nodeDir;
+        Env env(*this, envconfig(onlineDeleteGenerational, nodeDir.path()));
+        auto* const gen = dynamic_cast<NodeStore::DatabaseGenerationalImp*>(
+            &env.app().getNodeStore());
+        if (!BEAST_EXPECT(gen))
+            return;
+        auto& store = env.app().getSHAMapStore();
+        waitForReady(env);
+
+        // Accounts that are created and then never touched again, and one
+        // that is busy in every ledger.
+        for (int i = 0; i < 20; ++i)
+            env.fund(XRP(1000), Account("dormant" + std::to_string(i)));
+        Account const busy{"busy"};
+        env.fund(XRP(10000), busy);
+        env.close();
+
+        // Every node of the validated ledger's state tree must be in the
+        // node store itself, not just in a cache.
+        auto const checkReachable = [&] {
+            auto const ledger =
+                env.app().getLedgerMaster().getValidatedLedger();
+            if (!BEAST_EXPECT(ledger))
+                return;
+            std::uint64_t nodes = 0;
+            std::uint64_t missing = 0;
+            ledger->stateMap().snapShot(false)->visitNodes(
+                [&](SHAMapTreeNode const& node) {
+                    ++nodes;
+                    if (!env.app().getNodeStore().fetchNodeObject(
+                            node.getHash().as_uint256()))
+                        ++missing;
+                    return true;
+                });
+            BEAST_EXPECT(nodes > 20);
+            BEAST_EXPECT(missing == 0);
+        };
+
+        auto lastRotated = store.getLastRotated();
+        for (int r = 0; r < 4; ++r)
+        {
+            for (int i = 0; i < 4 * deleteInterval &&
+                 store.getLastRotated() == lastRotated;
+                 ++i)
+            {
+                env(pay(busy, env.master, XRP(1)));
+                env.close();
+                store.rendezvous();
+            }
+            BEAST_EXPECT(store.getLastRotated() != lastRotated);
+            // SQL keeps everything from the previous rotation point on.
+            ledgerCheck(
+                env, env.closed()->info().seq - lastRotated + 1, lastRotated);
+            lastRotated = store.getLastRotated();
+        }
+
+        // Read the stats first: the reachability check below reads every
+        // state node, and ordinary reads that hit the archive copy it into
+        // writable (as DatabaseRotatingImp does), which would hide the
+        // next sweep's promotions.
+        auto const s = gen->stats();
+        checkReachable();
+        BEAST_EXPECT(s.rotations >= 4);
+        BEAST_EXPECT(s.promoted > 0);
+        // In steady state the dormant accounts (and the inner nodes above
+        // them) sit in cold and are not copied again; only what changed
+        // since the last rotation is promoted.
+        BEAST_EXPECT(s.lastSweepLiveCold >= 20);
+        BEAST_EXPECT(s.lastSweepPromoted < s.lastSweepLiveCold);
+        BEAST_EXPECT(boost::filesystem::exists(gen->coldName()));
+        BEAST_EXPECT(NodeStore::DatabaseGenerationalImp::hasColdState(
+            nodeDir.path(), "rippledb-cold"));
+        log << "generational online_delete: " << s.rotations
+            << " rotations, last sweep promoted " << s.lastSweepPromoted
+            << " objects and left " << s.lastSweepLiveCold
+            << " live cold objects untouched" << std::endl;
+    }
+
+    void
+    testGenerationalConfig()
+    {
+        testcase("generational online_delete configuration");
+        using namespace jtx;
+
+        // Not with pinned history.
+        {
+            beast::temp_dir nodeDir;
+            beast::temp_dir pinnedDir;
+            try
+            {
+                Env env(*this, envconfig([&](std::unique_ptr<Config> cfg) {
+                    cfg = onlineDeleteGenerational(
+                        std::move(cfg), nodeDir.path());
+                    auto& section = cfg->section(ConfigSection::nodeDatabase());
+                    section.set("generational", "1");
+                    section.set("pinned_type", "memory");
+                    section.set("pinned_path", pinnedDir.path());
+                    return cfg;
+                }));
+                fail("generational=1 with pinned_type should throw");
+            }
+            catch (std::exception const& e)
+            {
+                BEAST_EXPECT(
+                    std::string(e.what()).find("pinned_type") !=
+                    std::string::npos);
+            }
+        }
+
+        // Cold state is never silently ignored: turning generational off
+        // on a store that has it is refused before anything is touched.
+        {
+            beast::temp_dir nodeDir;
+            {
+                Env env(
+                    *this, envconfig(onlineDeleteGenerational, nodeDir.path()));
+                env.close();
+            }
+            BEAST_EXPECT(NodeStore::DatabaseGenerationalImp::hasColdState(
+                nodeDir.path(), "rippledb-cold"));
+            try
+            {
+                Env env(*this, envconfig([&](std::unique_ptr<Config> cfg) {
+                    cfg = onlineDeleteGenerational(
+                        std::move(cfg), nodeDir.path());
+                    cfg->section(ConfigSection::nodeDatabase())
+                        .set("generational", "0");
+                    return cfg;
+                }));
+                fail("cold state without generational=1 should throw");
+            }
+            catch (std::exception const& e)
+            {
+                BEAST_EXPECT(
+                    std::string(e.what()).find("cold state") !=
+                    std::string::npos);
+            }
+            BEAST_EXPECT(NodeStore::DatabaseGenerationalImp::hasColdState(
+                nodeDir.path(), "rippledb-cold"));
+        }
+
+        // Other backends keep DatabaseRotatingImp unless asked.
+        {
+            beast::temp_dir nodeDir;
+            Env env(*this, envconfig(onlineDeleteStoring, nodeDir.path()));
+            BEAST_EXPECT(
+                dynamic_cast<NodeStore::DatabaseGenerationalImp*>(
+                    &env.app().getNodeStore()) == nullptr);
+            BEAST_EXPECT(
+                dynamic_cast<NodeStore::DatabaseRotatingImp*>(
+                    &env.app().getNodeStore()) != nullptr);
+        }
+    }
+#endif
 
     void
     testCanDelete()
@@ -1433,6 +1612,10 @@ public:
         testClear();
         testAutomatic(false);
         testAutomatic(true);
+#if defined(__linux__) || defined(__APPLE__)
+        testGenerational();
+        testGenerationalConfig();
+#endif
         testRotatingAccessors();
         testCanDelete();
         testArchiveReadSurvivesRotation();

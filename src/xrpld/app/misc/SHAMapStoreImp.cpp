@@ -26,12 +26,15 @@
 #include <xrpld/app/rdb/backend/SQLiteDatabase.h>
 #include <xrpld/core/ConfigSections.h>
 #include <xrpld/nodestore/Scheduler.h>
+#include <xrpld/nodestore/detail/DatabaseGenerationalImp.h>
 #include <xrpld/nodestore/detail/DatabasePinnedImp.h>
 #include <xrpld/nodestore/detail/DatabaseRotatingImp.h>
 #include <xrpld/shamap/SHAMapMissingNode.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <algorithm>
+#include <bit>
 #include <iostream>
 
 #include <xrpl/json/json_reader.h>
@@ -171,6 +174,24 @@ SHAMapStoreImp::SHAMapStoreImp(
     // Always initialize state database for pinned ranges persistence
     state_db_.init(config, dbName_);
 
+    // Cold state holds live ledger state that exists nowhere else. Opening
+    // the store any other way would silently lose it, so refuse, before
+    // anything in the directory is touched.
+    auto const refuseOrphanedColdState = [&] {
+        if (generational_ || isNullBackend_)
+            return;
+        auto const path = get(section, "path");
+        if (!path.empty() &&
+            NodeStore::DatabaseGenerationalImp::hasColdState(
+                path, coldPrefix()))
+            Throw<std::runtime_error>(
+                "The node store at " + path +
+                " holds generational cold state (" + coldPrefix() +
+                ".current). Set online_delete and generational=1 in [" +
+                ConfigSection::nodeDatabase() +
+                "], or remove the node store to start over.");
+    };
+
     if (deleteInterval_)
     {
         // Configuration that affects the behavior of online delete
@@ -207,8 +228,42 @@ SHAMapStoreImp::SHAMapStoreImp(
                 std::to_string(config.LEDGER_HISTORY) + ")");
         }
 
+        // Generational online delete: on by default for mmap, which is
+        // what it was built for; any persistent backend may opt in.
+        bool const isMmap = boost::iequals(get(section, "type"), "mmap");
+        bool const pinned = section.exists("pinned_type");
+        generational_ = isMmap && !pinned && !isNullBackend_;
+        if (section.exists("generational"))
+        {
+            get_if_exists(section, "generational", generational_);
+            if (generational_ && pinned)
+                Throw<std::runtime_error>(
+                    "generational=1 cannot be combined with pinned_type");
+            if (generational_ && isNullBackend_)
+            {
+                JLOG(journal_.warn())
+                    << "generational=1 has no effect on the null node store";
+                generational_ = false;
+            }
+        }
+        if (generational_)
+        {
+            get_if_exists(
+                section, "cold_compact_dead_percent", coldCompactDeadPercent_);
+            if (coldCompactDeadPercent_ > 100)
+                Throw<std::runtime_error>(
+                    "cold_compact_dead_percent must be between 0 and 100");
+            get_if_exists(
+                section, "cold_compact_min_objects", coldCompactMinObjects_);
+        }
+
+        refuseOrphanedColdState();
         if (!isNullBackend_)
             dbPaths();
+    }
+    else
+    {
+        refuseOrphanedColdState();
     }
 }
 
@@ -265,8 +320,31 @@ SHAMapStoreImp::makeNodeStore(int readThreads)
             state_db_.setState(state);
         }
 
+        if (generational_)
+        {
+            NodeStore::DatabaseGenerationalImp::Options options;
+            options.directory = get(nscfg, "path");
+            options.prefix = coldPrefix();
+            options.compactDeadPercent = coldCompactDeadPercent_;
+            options.compactMinObjects = coldCompactMinObjects_;
+            auto dbg = std::make_unique<NodeStore::DatabaseGenerationalImp>(
+                scheduler_,
+                readThreads,
+                std::move(writableBackend),
+                std::move(archiveBackend),
+                [this](std::string const& path) {
+                    return makeBackendCold(path);
+                },
+                std::move(options),
+                nscfg,
+                app_.logs().journal(nodeStoreName_));
+            fdRequired_ += dbg->fdRequired();
+            dbGenerational_ = dbg.get();
+            dbRotating_ = dbg.get();
+            db = std::move(dbg);
+        }
         // Check if DatabasePinned should be created
-        if (nscfg.exists("pinned_type"))
+        else if (nscfg.exists("pinned_type"))
         {
             // DatabasePinned uses the same rotation backends as
             // DatabaseRotating but adds a persistent backend for pinned nodes
@@ -547,6 +625,7 @@ SHAMapStoreImp::run()
 
             JLOG(journal_.debug()) << "copying ledger " << validatedSeq;
             std::uint64_t nodeCount = 0;
+            dbRotating_->beginRotationSweep();
 
             try
             {
@@ -559,11 +638,13 @@ SHAMapStoreImp::run()
             }
             catch (SHAMapMissingNode const& e)
             {
+                dbRotating_->endRotationSweep();
                 JLOG(journal_.error())
                     << "Missing node while copying ledger before rotate: "
                     << e.what();
                 continue;
             }
+            dbRotating_->endRotationSweep();
 
             if (healthWait() == stopping)
                 return;
@@ -577,6 +658,12 @@ SHAMapStoreImp::run()
                 return;
             // Only log if we completed without a "health" abort
             JLOG(journal_.debug()) << validatedSeq << " freshened caches";
+
+            if (dbGenerational_)
+            {
+                if (auto const ws = dbGenerational_->writableWriteStats())
+                    youngObjectsHint_ = ws->objects;
+            }
 
             JLOG(journal_.debug()) << "Making a new backend";
             auto newBackend = makeBackendRotating();
@@ -603,6 +690,18 @@ SHAMapStoreImp::run()
                 });
 
             JLOG(journal_.warn()) << "finished rotation " << validatedSeq;
+            if (dbGenerational_)
+            {
+                auto const s = dbGenerational_->stats();
+                JLOG(journal_.warn())
+                    << "generational rotation " << validatedSeq << ": promoted "
+                    << s.lastSweepPromoted << " objects to cold state, "
+                    << s.lastSweepLiveCold
+                    << " live cold objects left untouched"
+                    << (s.coldDeadPercent ? ", cold " +
+                                std::to_string(*s.coldDeadPercent) + "% dead"
+                                          : std::string{});
+            }
         }
     }
 }
@@ -720,6 +819,54 @@ SHAMapStoreImp::makeBackendRotating(std::string path)
     }
 
     section.set("path", newPath.string());
+
+    if (generational_ && boost::iequals(get(section, "type"), "mmap"))
+    {
+        // A young generation lives for two online_delete intervals and can
+        // be rebuilt from its own data log, so its index is left to kernel
+        // writeback instead of being msynced on every commit.
+        if (!section.exists("mmap_index_sync"))
+            section.set("mmap_index_sync", "deferred");
+
+        // Size a new generation's index for what the last one held, so that
+        // it never doubles: each doubling rewrites the whole index.
+        if (path.empty() && youngObjectsHint_ > 0)
+        {
+            auto const configured = get<std::uint64_t>(
+                section, "mmap_initial_slots", std::uint64_t{65536});
+            auto const want = std::clamp<std::uint64_t>(
+                std::bit_ceil(youngObjectsHint_ / 2 * 5),
+                configured,
+                std::uint64_t{1} << 36);
+            section.set("mmap_initial_slots", std::to_string(want));
+        }
+    }
+
+    auto backend{NodeStore::Manager::instance().make_Backend(
+        section,
+        megabytes(
+            app_.config().getValueFor(SizedItem::burstSize, std::nullopt)),
+        scheduler_,
+        app_.logs().journal(nodeStoreName_))};
+    backend->open();
+    return backend;
+}
+
+std::unique_ptr<NodeStore::Backend>
+SHAMapStoreImp::makeBackendCold(std::string const& path)
+{
+    Section section{app_.config().section(ConfigSection::nodeDatabase())};
+    section.set("path", path);
+
+    if (boost::iequals(get(section, "type"), "mmap"))
+    {
+        // Cold state is written in one burst per rotation and made durable
+        // at its end, before the generation it came from is unlinked.
+        // Periodic commits in the middle of the burst would only write the
+        // same index pages more than once.
+        section.set("mmap_index_sync", "commit");
+        section.set("mmap_sync_interval_ms", "0");
+    }
 
     auto backend{NodeStore::Manager::instance().make_Backend(
         section,

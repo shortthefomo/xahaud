@@ -37,6 +37,10 @@
 
 namespace ripple {
 
+namespace NodeStore {
+class DatabaseGenerationalImp;
+}  // namespace NodeStore
+
 class NetworkOPs;
 
 class SHAMapStoreImp : public SHAMapStore
@@ -93,6 +97,16 @@ private:
     NodeStore::Scheduler& scheduler_;
     beast::Journal const journal_;
     NodeStore::DatabaseRotating* dbRotating_ = nullptr;
+    // Set when online delete is generational (young generations plus a
+    // cold-state store; see DatabaseGenerationalImp). Same object as
+    // dbRotating_.
+    NodeStore::DatabaseGenerationalImp* dbGenerational_ = nullptr;
+    bool generational_ = false;
+    std::uint32_t coldCompactDeadPercent_ = 50;
+    std::uint64_t coldCompactMinObjects_ = 1000000;
+    // Objects held by the generation that most recently became the archive;
+    // sizes the next generation's index so that it never has to double.
+    std::uint64_t youngObjectsHint_ = 0;
     SavedStateDB state_db_;
     std::thread thread_;
     bool stop_ = false;
@@ -210,6 +224,15 @@ private:
 
     std::unique_ptr<NodeStore::Backend>
     makeBackendRotating(std::string path = std::string());
+
+    std::unique_ptr<NodeStore::Backend>
+    makeBackendCold(std::string const& path);
+
+    std::string
+    coldPrefix() const
+    {
+        return dbPrefix_ + "-cold";
+    }
 
     template <class CacheInstance>
     bool

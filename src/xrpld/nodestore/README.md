@@ -95,6 +95,15 @@ Choices for 'type' (not case-sensitive)
  lock free. The design notes are at the top of
  `backend/MmapFactory.cpp`.
 
+ With `online_delete`, mmap uses generational online delete by default
+ (`detail/DatabaseGenerationalImp.h`): the two rotating generations plus a
+ cold-state store. Objects that survive a generation are appended to cold
+ state once; a retiring generation is deleted as whole files, with no copy of
+ the transaction data and superseded state it holds. Young generations use
+ `mmap_index_sync=deferred` (index written back lazily, rebuilt from the data
+ log after a crash) and are presized from the previous generation's object
+ count so that their index never doubles.
+
 * **SQLite**
 
  Use SQLite.
