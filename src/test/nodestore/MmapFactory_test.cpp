@@ -364,6 +364,138 @@ public:
     }
 
     void
+    testDeferredIndex()
+    {
+        testcase("deferred index sync: no index msync, rebuild after crash");
+
+        using namespace boost::filesystem;
+        DummyScheduler scheduler;
+        test::SuiteJournal journal("MmapBackend_test", *this);
+
+        // Commit accounting: with mmap_index_sync=commit every commit
+        // msyncs the index; with deferred only a clean close does.
+        for (auto const deferred : {false, true})
+        {
+            beast::temp_dir dir;
+            auto params = makeParams(dir.path(), 4096);
+            params.set("mmap_sync_interval_ms", "0");
+            params.set("mmap_index_sync", deferred ? "deferred" : "commit");
+            auto backend = makeBackend(params, scheduler, journal);
+            for (int round = 0; round < 5; ++round)
+            {
+                storeBatch(*backend, createPredictableBatch(200, 40 + round));
+                BEAST_EXPECT(backend->syncDurable());
+            }
+            auto const before = backend->getWriteStats();
+            if (!BEAST_EXPECT(before))
+                continue;
+            BEAST_EXPECT(before->objects == 1000);
+            BEAST_EXPECT(before->objectsWritten == 1000);
+            BEAST_EXPECT(before->bytesAppended > 0);
+            BEAST_EXPECT(before->dataSyncs == 5);
+            BEAST_EXPECT(before->indexSyncs == (deferred ? 0 : 5));
+            log << (deferred ? "deferred" : "commit  ")
+                << " index sync: 5 commits -> data syncs " << before->dataSyncs
+                << ", index msyncs " << before->indexSyncs << " ("
+                << before->indexBytesSynced
+                << " index bytes handed to msync), superblock writes "
+                << before->superblockWrites << std::endl;
+
+            backend->close();
+            auto const after = backend->getWriteStats();
+            // A clean close always leaves a trusted index behind.
+            BEAST_EXPECT(after && after->indexSyncs == before->indexSyncs + 1);
+            backend->open();
+            BEAST_EXPECT(countObjects(*backend) == 1000);
+            BEAST_EXPECT(backend->getWriteStats()->indexRebuilds == 0);
+        }
+
+        // Crash recovery: the index on disk is not trusted, nor needed.
+        beast::temp_dir live;
+        beast::temp_dir crashed;
+        auto const committed = createPredictableBatch(500, 17);
+        auto const uncommitted = createPredictableBatch(500, 18);
+        auto params = makeParams(live.path(), 4096);
+        params.set("mmap_sync_interval_ms", "0");
+        params.set("mmap_index_sync", "deferred");
+        {
+            auto backend = makeBackend(params, scheduler, journal);
+            storeBatch(*backend, committed);
+            BEAST_EXPECT(backend->syncDurable());
+            storeBatch(*backend, uncommitted);
+
+            for (auto const name : {"mmap.dat", "mmap.idx"})
+                copy_file(live.file(name), crashed.file(name));
+        }
+
+        // The worst case for the index: none of its pages reached the disk
+        // (keep only the superblocks, drop the table entirely).
+        resize_file(crashed.file("mmap.idx"), 1024 * 1024);
+        auto const datPath = crashed.file("mmap.dat");
+        for (int i = 0; i < 10; ++i)
+            damageRecord(datPath, uncommitted[i]);
+        damageRecord(datPath, committed[0]);
+
+        auto crashedParams = makeParams(crashed.path(), 4096);
+        crashedParams.set("mmap_index_sync", "deferred");
+        auto const checkRecovered = [&](Backend& backend) {
+            // A damaged record is skipped by the rebuild (it is fetched
+            // from the network again); everything else that was whole on
+            // disk is found, committed or not.
+            BEAST_EXPECT(fetchOne(backend, committed[0]) == notFound);
+            for (std::size_t i = 1; i < committed.size(); ++i)
+                BEAST_EXPECT(fetchOne(backend, committed[i]) == ok);
+            for (std::size_t i = 0; i < uncommitted.size(); ++i)
+                BEAST_EXPECT(
+                    fetchOne(backend, uncommitted[i]) ==
+                    (i < 10 ? notFound : ok));
+            BEAST_EXPECT(
+                countObjects(backend) ==
+                committed.size() + uncommitted.size() - 11);
+        };
+        {
+            auto backend = makeBackend(crashedParams, scheduler, journal);
+            BEAST_EXPECT(backend->getWriteStats()->indexRebuilds == 1);
+            checkRecovered(*backend);
+        }
+        {
+            // Closed cleanly after the rebuild: opened without one.
+            auto backend = makeBackend(crashedParams, scheduler, journal);
+            BEAST_EXPECT(backend->getWriteStats()->indexRebuilds == 0);
+            checkRecovered(*backend);
+            storeBatch(*backend, committed);
+            storeBatch(*backend, uncommitted);
+            BEAST_EXPECT(
+                countObjects(*backend) ==
+                committed.size() + uncommitted.size());
+        }
+
+        // A crash during the rebuild itself, or a second crash, is handled
+        // the same way: the rebuild just runs again.
+        {
+            beast::temp_dir again;
+            {
+                auto backend = makeBackend(crashedParams, scheduler, journal);
+                for (auto const name : {"mmap.dat", "mmap.idx"})
+                    copy_file(crashed.file(name), again.file(name));
+            }
+            auto againParams = makeParams(again.path(), 4096);
+            againParams.set("mmap_index_sync", "deferred");
+            auto backend = makeBackend(againParams, scheduler, journal);
+            BEAST_EXPECT(backend->getWriteStats()->indexRebuilds == 1);
+            for (auto const& batch : {committed, uncommitted})
+            {
+                Batch copy;
+                fetchCopyOfBatch(*backend, &copy, batch);
+                BEAST_EXPECT(areBatchesEqual(batch, copy));
+            }
+            BEAST_EXPECT(
+                countObjects(*backend) ==
+                committed.size() + uncommitted.size());
+        }
+    }
+
+    void
     testLifecycle()
     {
         testcase("lifecycle and configuration");
@@ -439,7 +571,8 @@ public:
         for (auto const& [key, value] :
              {std::pair{"mmap_segment_mb", "3"},
               std::pair{"mmap_initial_slots", "5"},
-              std::pair{"mmap_sync_interval_ms", "-1"}})
+              std::pair{"mmap_sync_interval_ms", "-1"},
+              std::pair{"mmap_index_sync", "sometimes"}})
         {
             auto params = makeParams(dir.file("badconfig"));
             params.set(key, value);
@@ -462,6 +595,7 @@ public:
         testGrowth();
         testConcurrency();
         testRecovery();
+        testDeferredIndex();
         testLifecycle();
     }
 };

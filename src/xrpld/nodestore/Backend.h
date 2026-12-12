@@ -28,6 +28,33 @@
 namespace ripple {
 namespace NodeStore {
 
+/** What a backend has written to storage since it was opened.
+
+    Used to account for write amplification: how many bytes of objects
+    were appended, and how often the backend forced its files to stable
+    storage. Counters only ever grow while the backend is open.
+*/
+struct BackendWriteStats
+{
+    /** Objects the backend currently holds (index entries). */
+    std::uint64_t objects = 0;
+    /** Objects appended since open (duplicates of held objects excluded). */
+    std::uint64_t objectsWritten = 0;
+    /** Bytes appended to the data log since open, record headers included. */
+    std::uint64_t bytesAppended = 0;
+    /** fsync/fdatasync calls on the data log. */
+    std::uint64_t dataSyncs = 0;
+    /** msync calls on the index. */
+    std::uint64_t indexSyncs = 0;
+    /** Bytes of index mapping handed to msync (an upper bound on the index
+        bytes written by those syncs; only dirty pages are written). */
+    std::uint64_t indexBytesSynced = 0;
+    /** Superblock (metadata) page writes. */
+    std::uint64_t superblockWrites = 0;
+    /** Whole-index rewrites: doublings, and rebuilds after a crash. */
+    std::uint64_t indexRebuilds = 0;
+};
+
 /** A backend used for the NodeStore.
 
     The NodeStore uses a swappable backend so that other database systems
@@ -173,6 +200,13 @@ public:
      */
     virtual std::optional<std::size_t>
     getBlockSize() const
+    {
+        return std::nullopt;
+    }
+
+    /** Write accounting, for backends that keep it. */
+    virtual std::optional<BackendWriteStats>
+    getWriteStats() const
     {
         return std::nullopt;
     }

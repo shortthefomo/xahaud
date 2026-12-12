@@ -66,6 +66,26 @@
 //     a durable superblock already covers it, so no slot can point outside
 //     the file.
 //
+// Index durability (mmap_index_sync):
+//
+//   commit    (default) Every commit msyncs the index table after syncing
+//             the data, as described above. After a crash only the slots
+//             written since the last commit have to be checked.
+//
+//   deferred  Commits sync the data log and the superblock but never msync
+//             the index; its dirty pages reach the disk only when the
+//             kernel writes them back on its own schedule (or at a clean
+//             close). Index inserts land on uniformly random 4 KiB pages,
+//             so a commit every second rewrites one whole page per object
+//             stored in that second; leaving them to writeback lets many
+//             inserts share each page write and takes the msync off the
+//             commit path entirely. The price is recovery: after an
+//             unclean shutdown the index is not trusted at all and is
+//             rebuilt by one sequential pass over the data log, which is
+//             self-describing (every record carries its key and a salted
+//             checksum). Suited to stores that are bounded in size, such as
+//             the young generations of a generational node store.
+//
 // Threading: fetch() is lock free. store() serializes on one mutex for the
 // probe + append + publish. One maintenance thread per backend preallocates
 // space, grows the index incrementally (writers keep running), and commits.
@@ -145,6 +165,9 @@ constexpr std::size_t kMaxSegments = 16384;
 
 constexpr std::uint32_t kVersion = 1;
 constexpr std::uint32_t kFlagClean = 1;
+// The store was in use with mmap_index_sync=deferred: after an unclean
+// shutdown the index cannot be trusted and is rebuilt from the data log.
+constexpr std::uint32_t kFlagIndexDeferred = 2;
 constexpr char kDatMagic[8] = {'X', 'A', 'H', 'M', 'M', 'D', 'A', 'T'};
 constexpr char kIdxMagic[8] = {'X', 'A', 'H', 'M', 'M', 'I', 'D', 'X'};
 
@@ -352,6 +375,7 @@ class MmapBackend : public Backend
     std::chrono::milliseconds const syncInterval_;
     std::uint64_t const initialSlots_;
     unsigned const configuredSegShift_;
+    bool const deferredIndex_;
 
     std::atomic<bool> deletePath_{false};
     std::atomic<bool> open_{false};
@@ -375,7 +399,7 @@ class MmapBackend : public Backend
     std::atomic<std::uint64_t> allocEnd_{0};  // written under metaMutex_
 
     // Index. writeMutex_ guards everything that changes it.
-    std::mutex writeMutex_;
+    mutable std::mutex writeMutex_;
     std::condition_variable writeCv_;
     std::atomic<Table*> table_{nullptr};
     std::vector<std::unique_ptr<Table>> tables_;
@@ -410,6 +434,15 @@ class MmapBackend : public Backend
     std::atomic<bool> kickPending_{false};
     std::atomic<bool> stopping_{false};
 
+    // Write accounting (see BackendWriteStats).
+    std::atomic<std::uint64_t> statObjectsWritten_{0};
+    std::atomic<std::uint64_t> statBytesAppended_{0};
+    std::atomic<std::uint64_t> statDataSyncs_{0};
+    std::atomic<std::uint64_t> statIndexSyncs_{0};
+    std::atomic<std::uint64_t> statIndexBytesSynced_{0};
+    std::atomic<std::uint64_t> statSuperWrites_{0};
+    std::atomic<std::uint64_t> statIndexRebuilds_{0};
+
 public:
     MmapBackend(
         std::size_t keyBytes,
@@ -423,6 +456,7 @@ public:
         , syncInterval_(parseSyncInterval(keyValues))
         , initialSlots_(parseInitialSlots(keyValues))
         , configuredSegShift_(parseSegShift(keyValues))
+        , deferredIndex_(parseIndexSync(keyValues))
         , segs_(new std::atomic<std::uint8_t*>[kMaxSegments]())
     {
         if (name_.empty())
@@ -707,6 +741,25 @@ public:
         return 3;
     }
 
+    std::optional<BackendWriteStats>
+    getWriteStats() const override
+    {
+        BackendWriteStats s;
+        {
+            std::lock_guard lock(writeMutex_);
+            s.objects = count_;
+        }
+        s.objectsWritten = statObjectsWritten_.load(std::memory_order_relaxed);
+        s.bytesAppended = statBytesAppended_.load(std::memory_order_relaxed);
+        s.dataSyncs = statDataSyncs_.load(std::memory_order_relaxed);
+        s.indexSyncs = statIndexSyncs_.load(std::memory_order_relaxed);
+        s.indexBytesSynced =
+            statIndexBytesSynced_.load(std::memory_order_relaxed);
+        s.superblockWrites = statSuperWrites_.load(std::memory_order_relaxed);
+        s.indexRebuilds = statIndexRebuilds_.load(std::memory_order_relaxed);
+        return s;
+    }
+
 private:
     //--------------------------------------------------------------------------
     // Configuration
@@ -732,6 +785,19 @@ private:
             Throw<std::runtime_error>(
                 "Invalid mmap_initial_slots: must be between 1024 and 2^40");
         return std::bit_ceil(n);
+    }
+
+    static bool
+    parseIndexSync(Section const& keyValues)
+    {
+        auto const mode =
+            get(keyValues, "mmap_index_sync", std::string{"commit"});
+        if (mode == "commit")
+            return false;
+        if (mode == "deferred")
+            return true;
+        Throw<std::runtime_error>(
+            "Invalid mmap_index_sync: must be \"commit\" or \"deferred\"");
     }
 
     static unsigned
@@ -964,12 +1030,17 @@ private:
         if (sb.keyBytes != keyBytes_)
             Throw<std::runtime_error>("mmap nodestore: key size mismatch");
 
+        bool const clean = (sb.flags & kFlagClean) != 0;
+        // Deferred index mode, stopped uncleanly: the table on disk is not
+        // trusted (nor even required to be whole) and is rebuilt below.
+        bool const rebuild = !clean && (sb.flags & kFlagIndexDeferred) != 0;
+
         auto const tableBytes = sb.tableSlots * kSlotBytes;
         if (sb.segShift < 20 || sb.segShift > 36 || sb.tableSlots < kMinSlots ||
             !std::has_single_bit(sb.tableSlots) || sb.tableOff < kIdxAlign ||
             sb.tableOff % kIdxAlign != 0 || sb.tail < kDataStart ||
             sb.allocEnd < kDataStart ||
-            fileSize(idxFd_) < sb.tableOff + tableBytes ||
+            (!rebuild && fileSize(idxFd_) < sb.tableOff + tableBytes) ||
             fileSize(datFd_) < sb.tail)
             Throw<std::runtime_error>(
                 "mmap nodestore: database in " + name_ + " is damaged");
@@ -977,7 +1048,6 @@ private:
         salt_ = sb.salt;
         setGeometry(sb.segShift);
 
-        bool const clean = (sb.flags & kFlagClean) != 0;
         auto const allocEnd = std::max(sb.allocEnd, sb.tail);
         if (allocEnd > kMaxSegments * segSize_)
             Throw<std::runtime_error>(
@@ -987,19 +1057,27 @@ private:
             throwErrno("ftruncate");
         mapSegments(allocEnd);
 
-        // Drop whatever is not the live table: older generations that were
-        // not punched yet, or a rebuild that never finished.
-        idxEnd_ = sb.tableOff + tableBytes;
-        if (fileSize(idxFd_) > idxEnd_ &&
-            ::ftruncate(idxFd_, static_cast<off_t>(idxEnd_)) != 0)
-            throwErrno("ftruncate");
         if (sb.tableOff > kIdxAlign)
             punch(idxFd_, kIdxAlign, sb.tableOff - kIdxAlign);
 
-        auto table = mapTable(sb.tableOff, sb.tableSlots);
+        std::unique_ptr<Table> table;
         auto tail = sb.tail;
-        count_ = sb.count;
-        if (!clean)
+        if (rebuild)
+        {
+            table = rebuildIndex(sb, allocEnd, tail);
+        }
+        else
+        {
+            // Drop whatever is not the live table: older generations that
+            // were not punched yet, or a rebuild that never finished.
+            idxEnd_ = sb.tableOff + tableBytes;
+            if (fileSize(idxFd_) > idxEnd_ &&
+                ::ftruncate(idxFd_, static_cast<off_t>(idxEnd_)) != 0)
+                throwErrno("ftruncate");
+            table = mapTable(sb.tableOff, sb.tableSlots);
+            count_ = sb.count;
+        }
+        if (!clean && !rebuild)
         {
             // Slots written after the last commit are in the table but not
             // in the committed count, and the records they name may never
@@ -1047,11 +1125,131 @@ private:
         // is written, so that a crash is recognized as one.
         committed_ = sb;
         auto next = sb;
-        next.flags = 0;
+        next.flags = deferredIndex_ ? kFlagIndexDeferred : 0;
+        next.tableOff = tables_.back()->fileOff;
+        next.tableSlots = tables_.back()->nslots;
         next.tail = tail;
         next.allocEnd = allocEnd;
         next.count = count_;
         writeSuper(next);
+    }
+
+    // Deferred index mode after an unclean shutdown. Any slot written since
+    // the index was last synced may be missing from the table on disk, but
+    // the data log up to the committed tail is durable and self-describing.
+    // One sequential pass over it finds every whole record; the table is
+    // then recreated in place (so an interruption here just means doing it
+    // again next time) and synced once. Sets `tail` to where writing
+    // resumes. Caller is open().
+    std::unique_ptr<Table>
+    rebuildIndex(Super const& sb, std::uint64_t allocEnd, std::uint64_t& tail)
+    {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> found;
+        std::uint64_t lastEnd = kDataStart;
+        std::uint64_t skipped = 0;
+
+        for (std::uint64_t segBase = 0; segBase < allocEnd; segBase += segSize_)
+        {
+            std::uint8_t const* const base =
+                segs_[segBase >> segShift_].load(std::memory_order_acquire);
+            if (base == nullptr)
+                break;
+            auto const segEnd = std::min(segBase + segSize_, allocEnd);
+            ::madvise(
+                const_cast<std::uint8_t*>(base),
+                segEnd - segBase,
+                MADV_SEQUENTIAL);
+            auto off = std::max(segBase, kDataStart);
+            bool inGap = false;
+            while (off + sizeof(RecHdr) <= segEnd)
+            {
+                RecHdr hdr;
+                std::memcpy(&hdr, base + (off - segBase), sizeof(hdr));
+                auto const end = off + sizeof(RecHdr) + hdr.size;
+                if (hdr.size != 0 && hdr.size <= maxPayload_ && end <= segEnd &&
+                    checksum(
+                        base + (off - segBase) + sizeof(RecHdr), hdr.size) ==
+                        hdr.check)
+                {
+                    found.emplace_back(hashKey(hdr.key), off);
+                    lastEnd = std::max(lastEnd, end);
+                    off = alignUp(end, 8);
+                    inGap = false;
+                    continue;
+                }
+                // Not a whole record: the unwritten end of a segment, a
+                // record torn in the crash, or damage. Records are 8-byte
+                // aligned and never straddle segments, so step forward and
+                // resynchronize on the next one that verifies.
+                if (!inGap && hdr.size != 0)
+                    ++skipped;
+                inGap = true;
+                off += 8;
+            }
+            ::madvise(const_cast<std::uint8_t*>(base), segSize_, MADV_RANDOM);
+        }
+
+        // Never resume writing below what a durable superblock vouched for.
+        tail = alignUp(std::max(sb.tail, lastEnd), 8);
+        tail_.store(tail, std::memory_order_release);
+
+        auto nslots = std::max(sb.tableSlots, kMinSlots);
+        while (found.size() > nslots / 2)
+            nslots *= 2;
+
+        // Recreate the table region as zeros without writing them.
+        if (::ftruncate(idxFd_, static_cast<off_t>(sb.tableOff)) != 0)
+            throwErrno("ftruncate");
+        preallocate(idxFd_, sb.tableOff, nslots * kSlotBytes);
+        idxEnd_ = sb.tableOff + nslots * kSlotBytes;
+        auto table = mapTable(sb.tableOff, nslots);
+
+        std::uint64_t placed = 0;
+        for (auto const& [tag, ref] : found)
+        {
+            // The same object can be in the log twice (stored again after
+            // an earlier crash dropped it); index it once.
+            RecHdr hdr;
+            std::uint8_t const* data;
+            if (!loadHeader(ref, hdr, data))
+                continue;
+            bool dup = false;
+            auto i = table->home(tag);
+            for (std::uint64_t n = 0; n < table->nslots;
+                 ++n, i = table->next(i))
+            {
+                auto const r = table->ref(i);
+                if (r == 0)
+                    break;
+                std::uint8_t const* have;
+                std::uint32_t haveSize;
+                if (table->tag(i) == tag &&
+                    examine(r, hdr.key, have, haveSize) == Found::yes)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            table->place(tag, ref);
+            ++placed;
+        }
+        count_ = placed;
+
+        if (::msync(table->words, table->bytes, MS_SYNC) != 0)
+            throwErrno("msync index");
+        statIndexSyncs_.fetch_add(1, std::memory_order_relaxed);
+        statIndexBytesSynced_.fetch_add(
+            table->bytes, std::memory_order_relaxed);
+        statIndexRebuilds_.fetch_add(1, std::memory_order_relaxed);
+
+        JLOG(j_.warn()) << "mmap nodestore: " << name_
+                        << " was not closed cleanly; rebuilt its index from "
+                           "the data log: "
+                        << placed << " objects, " << skipped
+                        << " torn or damaged records skipped";
+        return table;
     }
 
     // For a slot found after an unclean shutdown: the offset just past its
@@ -1162,6 +1360,7 @@ private:
         alignas(8) std::uint8_t page[kPage] = {};
         std::memcpy(page, &next, sizeof(next));
         pwriteAll(superFd_, page, sizeof(page), (next.seq & 1) * kPage);
+        statSuperWrites_.fetch_add(1, std::memory_order_relaxed);
         committed_ = next;
     }
 
@@ -1370,6 +1569,9 @@ private:
                     if (rebuild_ && i < rebuild_->cursor)
                         rebuild_->to->place(hash, off);
                     ++count_;
+                    statObjectsWritten_.fetch_add(1, std::memory_order_relaxed);
+                    statBytesAppended_.fetch_add(
+                        rec, std::memory_order_relaxed);
 
                     bool const wantGrow = !rebuild_ && growError_.empty() &&
                         count_ > t->nslots / 2;
@@ -1423,9 +1625,19 @@ private:
 
         // Data, then the index that points into it, then the superblock
         // that vouches for both. Stores and file growth carry on meanwhile.
+        // With a deferred index only a clean close syncs it; otherwise the
+        // superblock says that the index must be rebuilt after a crash.
         syncFd(datFd_);
-        if (::msync(table->words, table->bytes, MS_SYNC) != 0)
-            throwErrno("msync index");
+        statDataSyncs_.fetch_add(1, std::memory_order_relaxed);
+        bool const syncIndex = clean || !deferredIndex_;
+        if (syncIndex)
+        {
+            if (::msync(table->words, table->bytes, MS_SYNC) != 0)
+                throwErrno("msync index");
+            statIndexSyncs_.fetch_add(1, std::memory_order_relaxed);
+            statIndexBytesSynced_.fetch_add(
+                table->bytes, std::memory_order_relaxed);
+        }
 
         {
             std::lock_guard meta(metaMutex_);
@@ -1434,7 +1646,8 @@ private:
             next.tableSlots = table->nslots;
             next.tail = tail;
             next.count = count;
-            next.flags = clean ? kFlagClean : 0;
+            next.flags =
+                clean ? kFlagClean : (deferredIndex_ ? kFlagIndexDeferred : 0);
             writeSuper(next);
         }
 
@@ -1549,6 +1762,7 @@ private:
                 {
                     table_.store(to, std::memory_order_release);
                     retired_.push_back(from);
+                    statIndexRebuilds_.fetch_add(1, std::memory_order_relaxed);
                     rebuild_.reset();
                     break;
                 }
