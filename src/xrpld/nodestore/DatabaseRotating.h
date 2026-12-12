@@ -42,6 +42,23 @@ public:
     {
     }
 
+    /** Called before SHAMapStore visits every node of the ledger that is
+        about to become the rotation point (the fetches it makes are the
+        ones with duplicate=true). Implementations that account for or
+        prepare that pass override this; it may be called again if a pass
+        is abandoned and retried.
+    */
+    virtual void
+    beginRotationSweep()
+    {
+    }
+
+    /** Called when that pass is over, whether it completed or not. */
+    virtual void
+    endRotationSweep()
+    {
+    }
+
     /** Rotates the backends.
 
         @param newBackend New writable backend
