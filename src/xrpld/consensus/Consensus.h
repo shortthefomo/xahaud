@@ -561,6 +561,27 @@ private:
     void
     mergeForcedTxs(std::unique_ptr<std::stringstream> const& clog);
 
+    /** Merge forced-inclusion transactions as soon as peer positions allow,
+        instead of waiting for the next establish timer tick.
+
+        Called whenever a peer position or transaction set becomes available
+        during establish. With featureRNG every proposer starts from a
+        different initial set, so waiting for the 1s tick to merge makes
+        convergence take at least two ticks. Merging eagerly lets the
+        proposers agree before the first consensus check.
+
+        To avoid proposing once per arriving peer, a merge only happens here
+        once as many peer positions as the previous round had proposers are
+        known and every known position's transaction set is acquired; until
+        then the timer tick remains the fallback. A node that is still short
+        of that count at the 1s tick merges there, and merges again here as
+        soon as a later position brings the count up.
+        Does nothing for an adaptor without the forcedTxOwner hook, and never
+        changes our position once the forced-inclusion window has closed.
+    */
+    void
+    tryEagerForcedMerge();
+
     /** The one transaction each owner may force into our position this
         round, chosen by mergeForcedTxs the first time the owner's position
         offers one. An owner whose position carries several cannot make us
@@ -877,6 +898,7 @@ Consensus<Adaptor>::peerProposalInternal(
         else if (result_)
         {
             updateDisputes(newPeerProp.nodeID(), ait->second);
+            tryEagerForcedMerge();
         }
     }
 
@@ -961,6 +983,9 @@ Consensus<Adaptor>::gotTxSet(
             JLOG(j_.warn())
                 << "By the time we got " << id << " no peers were proposing it";
         }
+
+        if (phase_ == ConsensusPhase::establish)
+            tryEagerForcedMerge();
     }
 }
 
@@ -1492,6 +1517,10 @@ Consensus<Adaptor>::closeLedger(std::unique_ptr<std::stringstream> const& clog)
         if (it != acquired_.end())
             createDisputes(it->second, clog);
     }
+
+    // Peer positions replayed or received while the ledger was open may
+    // already be complete.
+    tryEagerForcedMerge();
 }
 
 /** How many of the participants must agree to reach a given threshold?
@@ -1833,6 +1862,47 @@ Consensus<Adaptor>::mergeForcedTxs(
     if (!result_->position.isBowOut() &&
         (mode_.get() == ConsensusMode::proposing))
         adaptor_.propose(result_->position);
+}
+
+template <class Adaptor>
+void
+Consensus<Adaptor>::tryEagerForcedMerge()
+{
+    if constexpr (requires(Adaptor& a, Tx_t const& tx, Ledger_t const& l) {
+                      {
+                          a.forcedTxOwner(tx, l)
+                      } -> std::convertible_to<std::optional<NodeID_t>>;
+                  })
+    {
+        if (phase_ != ConsensusPhase::establish || !result_)
+            return;
+
+        // roundTime is otherwise only advanced by the establish timer, so
+        // refresh it: the forced-inclusion window check in forcedOwner must
+        // see the real elapsed time.
+        result_->roundTime.tick(clock_.now());
+
+        ConsensusParms const& parms = adaptor_.parms();
+        if (result_->roundTime.read() >=
+            parms.ledgerMIN_CONSENSUS + parms.ledgerGRANULARITY)
+            return;
+
+        // Wait for as many proposers as took part last round, and for every
+        // known peer position to have its transaction set, so that a merge
+        // normally picks up every contribution at once rather than proposing
+        // again for each position that arrives.
+        if (prevProposers_ == 0 || currPeerPositions_.size() < prevProposers_)
+            return;
+
+        for (auto const& [nodeId, peerPos] : currPeerPositions_)
+        {
+            if (acquired_.find(peerPos.proposal().position()) ==
+                acquired_.end())
+                return;
+        }
+
+        mergeForcedTxs({});
+    }
 }
 
 template <class Adaptor>
